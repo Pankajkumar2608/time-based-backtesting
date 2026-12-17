@@ -131,16 +131,14 @@ async function handleApi(req, res, url) {
     const body = await readJsonBody(req);
     const days = clampNumber(body.days, 1, 180, 30);
     const underlyings = normalizeUnderlyings(body.underlyings);
-    const maxSymbols = clampNumber(body.maxSymbols, 10, 1_000, 120);
-    const strikeBandPct = clampNumber(body.strikeBandPct, 0.05, 0.75, 0.2);
-    const concurrency = clampNumber(body.concurrency, 1, 3, 2);
+    const concurrency = clampNumber(body.concurrency, 1, 5, 3);
     const includeMarkPrice = body.includeMarkPrice !== false;
     const endAt = Date.now();
     const startAt = endAt - days * 24 * 60 * 60 * 1_000;
     const datasetName = `delta-${underlyings.join("-").toLowerCase()}-${days}d-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
-    downloadJob = { running: true, status: "running", message: "Starting Delta Exchange India download…", startedAt: new Date().toISOString(), finishedAt: null, datasetName, error: null };
-    runDownload({ startAt, endAt, underlyings, includeMarkPrice, strikeBandPct, maxSymbols, concurrency, datasetName });
-    return sendJson(res, 202, { accepted: true, datasetName, message: "Download started. This page will show progress." });
+    downloadJob = { running: true, status: "running", message: "Starting full backtest-chain download from Delta Exchange India…", startedAt: new Date().toISOString(), finishedAt: null, datasetName, error: null };
+    runDownload({ startAt, endAt, underlyings, includeMarkPrice, concurrency, datasetName });
+    return sendJson(res, 202, { accepted: true, datasetName, message: "Download started. Every expiry in the window is included with its near-spot call/put chain." });
   }
 
   if (req.method === "POST" && pathname === "/api/backtest") {
@@ -191,8 +189,7 @@ async function runDownload(options) {
       endAt: options.endAt,
       underlyings: options.underlyings,
       includeMarkPrice: options.includeMarkPrice,
-      strikeBandPct: options.strikeBandPct,
-      maxSymbols: options.maxSymbols,
+      maxSymbols: 0,
       concurrency: options.concurrency,
       indexSymbols: {},
       onProgress: (message) => { downloadJob.message = message; },

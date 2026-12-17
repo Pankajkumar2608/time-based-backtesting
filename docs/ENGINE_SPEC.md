@@ -49,7 +49,7 @@ An `open_position` action first resolves every leg using the same timestamp's un
 
 ## Contract selection
 
-Expiry selection is deterministic and uses only contracts listed and present in loaded data at the decision timestamp. Supported selectors: nearest, second-nearest, exact local expiry date, and minimum days to expiry. Strike selection: ATM, OTM/ITM step, signed offset from nearest listed strike, fixed strike, or closest premium. The current premium selector chooses the closest available candle open; it does not interpolate a synthetic quote.
+Expiry selection is deterministic and uses only contracts listed and present in loaded data at the decision timestamp. Supported selectors: nearest, second-nearest, exact local expiry date, and minimum days to expiry. A multi-leg package uses one common expiry: the nearest (or otherwise selected) expiry that can satisfy every leg. The engine does not open a diagonal by pairing a call from one expiry with a put from another. Strike selection: ATM, OTM/ITM step, signed offset from nearest listed strike, fixed strike, or closest premium. The current premium selector chooses the closest available candle open; it does not interpolate a synthetic quote.
 
 ## Strategy condition operands and position adjustments
 
@@ -88,7 +88,7 @@ Product metadata margin rates take precedence. If absent, the default short-opti
 
 ## Data validation
 
-The market-data book rejects duplicate symbol/time candles, non-finite prices, invalid OHLC ordering, negative option premiums, non-positive underlying prices and invalid volumes. Option traded and mark candles may be zero because a contract can expire worthless. The downloader records data gaps but does not synthesize data. Entry packages require a current option candle for all legs. Mark-trigger rules require actual mark candles and do not silently fall back to traded candles. If a current mark candle is missing during MTM / margin processing, the engine flags it and uses the current traded close instead of carrying a stale mark forward.
+The market-data book rejects duplicate symbol/time candles, non-finite prices, invalid OHLC ordering, negative option premiums, non-positive underlying prices and invalid volumes. Option traded and mark candles may be zero because a contract can expire worthless. The downloader records data gaps but does not synthesize data. By default it downloads every expiry in the requested window together with the near-spot call and put chain (ATM ± N listed strikes around that expiry's observed underlying range), including mark candles. A symbol cap is an optional smoke-test budget, not the normal path. Entry packages require a current option candle for all legs. Mark-trigger rules require actual mark candles and do not silently fall back to traded candles. If a current mark candle is missing during MTM / margin processing, the engine flags it and uses the current traded close instead of carrying a stale mark forward.
 
 ## Extension rules
 

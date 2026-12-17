@@ -7,7 +7,7 @@
 3. Review the Node web service and persistent disk described by `render.yaml`, then deploy.
 4. After deployment, open the service's Environment page and copy the generated `APP_TOKEN` value.
 5. Open the app URL, select the key icon in the top bar, paste the token and connect.
-6. Go to **Data manager** and begin with a 7-day BTC download and a small symbol limit. Increase the range and symbol cap only after checking the host's memory and disk usage.
+6. Go to **Data manager** and begin with a 7-day BTC download. The app downloads the full near-spot chain for every expiry in that window. Increase the lookback only after checking the host's memory and disk usage.
 
 The blueprint stores datasets and full backtest results on `/var/data` so they survive service restarts. The current deployment uses one Node process; do not scale to multiple instances without moving job state and storage to shared infrastructure.
 

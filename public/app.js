@@ -1,4 +1,5 @@
 (() => {
+  const IST = "Asia/Kolkata";
   const state = {
     health: null,
     datasets: [],
@@ -64,6 +65,19 @@
     }).format(new Date(Number(timestamp)));
   }
 
+  function groupWarnings(rows) {
+    const groups = [];
+    const indexByCode = new Map();
+    for (const warning of rows) {
+      if (!indexByCode.has(warning.code)) {
+        indexByCode.set(warning.code, groups.length);
+        groups.push({ code: warning.code, items: [] });
+      }
+      groups[indexByCode.get(warning.code)].items.push(warning);
+    }
+    return groups;
+  }
+
   function dateForZone(timestamp, timezone) {
     const parts = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(timestamp));
     const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
@@ -102,10 +116,9 @@
     updatePreflight();
     updateRunSummary();
     if (dataset && setDates && Number.isFinite(dataset.startAt) && Number.isFinite(dataset.endAt)) {
-      const timezone = $("timezone").value;
-      $("fromDate").value = dateForZone(dataset.startAt, timezone);
-      $("toDate").value = dateForZone(dataset.endAt, timezone);
-      $("dataRangePill").textContent = `${formatDate(dataset.startAt, timezone)} — ${formatDate(dataset.endAt, timezone)}`;
+      $("fromDate").value = dateForZone(dataset.startAt, IST);
+      $("toDate").value = dateForZone(dataset.endAt, IST);
+      $("dataRangePill").textContent = `${formatDate(dataset.startAt, IST)} — ${formatDate(dataset.endAt, IST)}`;
     } else if (!dataset) {
       $("dataRangePill").textContent = "No dataset loaded";
     }
@@ -256,7 +269,7 @@
     const risk = `${state.legs.length} legs · ${$("maxLoss").value ? "overall SL" : "no overall SL"} · ${$("maxProfit").value ? "overall target" : "no target"}`;
     $("runSummary").innerHTML = `
       <div><span>Structure</span><strong>${escapeHtml(structure)}</strong></div>
-      <div><span>Time window</span><strong>${escapeHtml(hold)} ${escapeHtml($("timezone").value.replace("Asia/", ""))}</strong></div>
+      <div><span>Time window</span><strong>${escapeHtml(hold)} IST</strong></div>
       <div><span>Risk</span><strong>${escapeHtml(risk)}</strong></div>`;
   }
 
@@ -268,7 +281,7 @@
     const fromDate = $("fromDate").value;
     const toDate = $("toDate").value;
     if (!fromDate || !toDate) throw new Error("Choose a from and to date.");
-    const timezone = $("timezone").value;
+    const timezone = IST;
     const startAt = zonedDateTimeToEpoch(fromDate, "00:00", timezone);
     const endAt = zonedDateTimeToEpoch(toDate, "23:59", timezone);
     if (endAt < startAt) throw new Error("To date must be on or after from date.");
@@ -451,7 +464,7 @@
       dataset: dataset.name,
       underlying: $("underlying").value,
       expiryIndex: $("chainExpiry").value || "0",
-      asOf: String(zonedDateTimeToEpoch($("toDate").value || dateForZone(dataset.endAt, $("timezone").value), "23:59", $("timezone").value)),
+      asOf: String(zonedDateTimeToEpoch($("toDate").value || dateForZone(dataset.endAt, IST), "23:59", IST)),
     });
     $("optionChainContent").innerHTML = '<div class="chain-empty">Loading historical option-chain snapshot…</div>';
     const chain = await api(`/api/option-chain?${params.toString()}`);
@@ -536,10 +549,6 @@
       const payload = {
         days: Number($("downloadDays").value),
         underlyings: $("downloadUnderlying").value.split(","),
-        maxSymbols: Number($("maxSymbols").value),
-        strikeBandPct: Number($("strikeBand").value),
-        concurrency: Number($("concurrency").value),
-        includeMarkPrice: $("includeMarks").checked,
       };
       const response = await api("/api/download", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
       $("downloadStatus").hidden = false;
@@ -749,7 +758,12 @@
     } else {
       const rows = result.warnings || [];
       if (!rows.length) return target.innerHTML = '<div class="ledger-empty">No engine warnings were emitted for this run.</div>';
-      target.innerHTML = `<div class="warning-list">${rows.map((warning) => `<div class="warning-item"><strong>${escapeHtml(warning.code)}</strong><span>${escapeHtml(warning.message)}${warning.timestamp ? ` · ${formatDate(warning.timestamp, state.lastStrategy?.timezone || "Asia/Kolkata", true)}` : ""}</span></div>`).join("")}</div>`;
+      target.innerHTML = `<div class="warning-list">${groupWarnings(rows).map((group) => {
+        const samples = group.items.slice(0, 4).map((warning) =>
+          `<span class="warning-sample">${escapeHtml(warning.message)}${warning.timestamp ? ` · ${formatDate(warning.timestamp, state.lastStrategy?.timezone || "Asia/Kolkata", true)}` : ""}</span>`).join("");
+        const extra = group.items.length > 4 ? `<small>+${group.items.length - 4} more with this code</small>` : "";
+        return `<div class="warning-item"><strong>${escapeHtml(group.code)}${group.items.length > 1 ? ` · ${group.items.length}` : ""}</strong>${samples}${extra}</div>`;
+      }).join("")}</div>`;
     }
   }
 
@@ -807,14 +821,6 @@
     $$("[data-template]").forEach((button) => button.classList.toggle("selected", button.dataset.template === $("structure").value));
   }
 
-  function updateTimezoneChip() {
-    $("timezoneChip").textContent = $("timezone").value;
-    if (state.selectedDataset) {
-      $("fromDate").value = dateForZone(state.selectedDataset.startAt, $("timezone").value);
-      $("toDate").value = dateForZone(state.selectedDataset.endAt, $("timezone").value);
-    }
-  }
-
   function bindEvents() {
     $$('[data-tab]').forEach((button) => button.addEventListener("click", () => setActiveTab(button.dataset.tab)));
     $$('[data-open-tab]').forEach((button) => button.addEventListener("click", () => setActiveTab(button.dataset.openTab)));
@@ -824,7 +830,6 @@
     $("chainExpiry").addEventListener("change", () => loadOptionChain().catch((error) => toast(error.message, "error")));
     $("structure").addEventListener("change", () => setTemplate($("structure").value));
     $("expiry").addEventListener("change", () => { updateStructureControls(); state.jsonEdited = false; updateJsonFromForm(); });
-    $("timezone").addEventListener("change", () => { updateTimezoneChip(); state.jsonEdited = false; updateJsonFromForm(); });
     $("addLegButton").addEventListener("click", () => {
       if (state.legs.length >= 6) return;
       state.legs = readLegEditor();
@@ -881,7 +886,6 @@
     $$(".builder-column input,.builder-column select").forEach((control) => {
       if (control.closest("#legsEditor")) return;
       control.addEventListener("input", () => {
-        if (control.id === "timezone") updateTimezoneChip();
         state.jsonEdited = false;
         updateJsonFromForm();
         updateRunSummary();

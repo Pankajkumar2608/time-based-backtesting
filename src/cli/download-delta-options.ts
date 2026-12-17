@@ -16,7 +16,10 @@ async function main(): Promise<void> {
 
   if (!(days > 0) || !Number.isFinite(days)) throw new Error("--days must be a positive number");
   console.log(`Downloading Delta India 1m options dataset: ${new Date(startAt).toISOString()} → ${new Date(endAt).toISOString()}`);
-  console.log(`Underlyings: ${underlyings.join(", ")}; strike band: ${numberArg(args, "strikeBand", 0.20) * 100}%`);
+  const chainSteps = numberArg(args, "chainSteps", 6);
+  const maxSymbols = numberArg(args, "maxSymbols", 0);
+  console.log(`Underlyings: ${underlyings.join(", ")}`);
+  console.log(`Chain: every expiry, ATM ±${chainSteps} listed strikes around that expiry's spot range${maxSymbols > 0 ? `; maxSymbols=${maxSymbols}` : " (no symbol cap)"}`);
   console.log(`Mark-price candles: ${includeMarkPrice ? "enabled" : "disabled (--no-mark)"}`);
   console.log("This is a public-data download; no API key is required.");
 
@@ -27,7 +30,8 @@ async function main(): Promise<void> {
     indexSymbols,
     includeMarkPrice,
     strikeBandPct: numberArg(args, "strikeBand", 0.20),
-    maxSymbols: numberArg(args, "maxSymbols", 0),
+    chainSteps,
+    maxSymbols,
     concurrency: numberArg(args, "concurrency", 2),
     onProgress: (message) => console.log(`[delta-data] ${message}`),
   });

@@ -54,7 +54,7 @@
         <button class="top-tab" data-tab="data"><span>02</span> Data manager <b id="datasetTabCount">0</b></button>
         <button class="top-tab" data-tab="results"><span>03</span> Results</button>
         <div class="tabbar-spacer"></div>
-        <div class="timezone-chip">◷ <span id="timezoneChip">Asia/Kolkata</span></div>
+        <div class="timezone-chip">◷ IST</div>
       </div>
 
       <section class="view active" id="view-builder">
@@ -92,11 +92,10 @@
               </div>
               <div class="legs-table-wrap"><table class="legs-table"><thead><tr><th>DIR</th><th>TYPE</th><th>STRIKE</th><th>STEPS / PRICE</th><th>LOTS</th><th>STOP TYPE / VALUE</th><th>TARGET TYPE / VALUE</th><th></th></tr></thead><tbody id="legsEditor"></tbody></table></div>
               <div class="section-divider"></div>
-              <div class="subheading-row"><div><h3>Backtest period</h3><p>All wall-clock rules use the selected strategy timezone.</p></div><div class="data-range-pill" id="dataRangePill">No dataset loaded</div></div>
-              <div class="form-grid three-col">
+              <div class="subheading-row"><div><h3>Backtest period</h3><p>All times are Indian Standard Time (IST). Delta options cash-settle at 17:30 IST.</p></div><div class="data-range-pill" id="dataRangePill">No dataset loaded</div></div>
+              <div class="form-grid two-col">
                 <label class="field"><span>From date</span><input id="fromDate" type="date" /></label>
                 <label class="field"><span>To date</span><input id="toDate" type="date" /></label>
-                <label class="field"><span>Strategy timezone</span><select id="timezone"><option value="Asia/Kolkata">Asia/Kolkata (IST)</option><option value="UTC">UTC</option><option value="Asia/Singapore">Asia/Singapore</option><option value="Europe/London">Europe/London</option><option value="America/New_York">America/New_York</option></select></label>
               </div>
             </section>
 
@@ -114,8 +113,8 @@
                 <label class="time-control"><span>EXIT TIME</span><input id="exitTime" type="time" value="15:15" /></label>
               </div>
               <div class="weekday-block"><div class="field-label">ALLOWED ENTRY DAYS</div><div class="weekday-pills" id="weekdayPills"><label><input type="checkbox" value="1" checked><span>MON</span></label><label><input type="checkbox" value="2" checked><span>TUE</span></label><label><input type="checkbox" value="3" checked><span>WED</span></label><label><input type="checkbox" value="4" checked><span>THU</span></label><label><input type="checkbox" value="5" checked><span>FRI</span></label><label><input type="checkbox" value="6" checked><span>SAT</span></label><label><input type="checkbox" value="7" checked><span>SUN</span></label></div></div>
-              <div class="timing-extras"><label class="check-card"><input type="checkbox" id="holdToExpiry"><span><strong>Hold to expiry (cash settlement)</strong><small>Skip scheduled exit and settle using exchange settlement data when available.</small></span></label><label class="field"><span>Max entries per day <em>initial + re-entries</em></span><input id="maxEntries" type="number" min="1" max="100" value="2" /></label></div>
-              <div class="inline-note"><span>ⓘ</span> The strategy clock is evaluated on available 1-minute underlying timestamps. For overnight holds, choose an exit time earlier than entry; for expiry holds, the dataset must include the contract's expiry settlement window.</div>
+              <div class="timing-extras"><label class="check-card"><input type="checkbox" id="holdToExpiry"><span><strong>Hold to expiry</strong><small>Skip the 15:15 exit. Delta cash-settles leftover positions at 17:30 IST using the exchange settlement price.</small></span></label><label class="field"><span>Max entries per day <em>initial + re-entries</em></span><input id="maxEntries" type="number" min="1" max="100" value="2" /></label></div>
+              <div class="inline-note"><span>ⓘ</span> Entry and exit times are IST on Delta India’s 1-minute candles. Overnight holds: set exit earlier than entry. Expiry holds need the contract’s 17:30 IST settlement bar in the dataset.</div>
             </section>
 
             <section class="panel">
@@ -179,7 +178,7 @@
               <div class="check-row"><span class="check-status" id="checkDataset">○</span><span>Dataset loaded</span></div>
               <div class="check-row"><span class="check-status" id="checkUnderlying">○</span><span>Underlying candles available</span></div>
               <div class="check-row"><span class="check-status" id="checkOptions">○</span><span>Option contracts available</span></div>
-              <div class="check-row"><span class="check-status" id="checkMarks">○</span><span>Mark candles for mark-trigger risk</span><em>Optional</em></div>
+              <div class="check-row"><span class="check-status" id="checkMarks">○</span><span>Mark candles for stop / margin checks</span></div>
             </section>
 
             <div class="notice-card"><span>i</span><p><strong>Testing environment</strong><br />This lab is for strategy research. Validate data coverage, fees, settlement and execution assumptions before using results for live decisions.</p></div>
@@ -191,14 +190,10 @@
         <div class="data-page-grid">
           <section class="panel">
             <div class="panel-heading"><div class="step-mark">01</div><div><h2>Delta Exchange India</h2><p>Fetch 1-minute option and index candles through the public market-data API.</p></div><span class="panel-tag">PUBLIC DATA</span></div>
-            <div class="callout"><span>↗</span><div><strong>Download historical options data</strong><p>Downloads are symbol-by-symbol and can be large. Start with BTC and a smaller symbol cap to validate the workflow.</p></div></div>
+            <div class="callout"><span>↗</span><div><strong>Download the backtest chain automatically</strong><p>Every expiry in the lookback is included, with the near-spot call and put strikes needed for ATM / 1-OTM / 2-OTM selection, plus mark candles. You do not pick a symbol cap. Longer lookbacks take more time and disk.</p></div></div>
             <div class="form-grid two-col data-download-fields">
-              <label class="field"><span>Lookback period</span><select id="downloadDays"><option value="7">7 days · quick test</option><option value="30" selected>30 days · recommended start</option><option value="60">60 days</option><option value="90">90 days</option><option value="180">180 days</option></select></label>
+              <label class="field"><span>Lookback period</span><select id="downloadDays"><option value="7">7 days · quick test</option><option value="30" selected>30 days</option><option value="60">60 days</option><option value="90">90 days</option><option value="180">180 days</option></select></label>
               <label class="field"><span>Underlying</span><select id="downloadUnderlying"><option value="BTC">BTC</option><option value="ETH">ETH</option><option value="SOL">SOL</option><option value="BTC,ETH">BTC + ETH</option></select></label>
-              <label class="field"><span>Maximum option symbols</span><input id="maxSymbols" type="number" min="10" max="1000" step="10" value="120" /></label>
-              <label class="field"><span>Strike band around observed spot</span><select id="strikeBand"><option value="0.1">±10%</option><option value="0.2" selected>±20%</option><option value="0.3">±30%</option><option value="0.5">±50%</option></select></label>
-              <label class="field"><span>Request concurrency</span><select id="concurrency"><option value="1">1 · cautious</option><option value="2" selected>2 · balanced</option><option value="3">3 · faster</option></select></label>
-              <label class="check-field"><input type="checkbox" id="includeMarks" checked /><span><strong>Download mark-price candles</strong><small>Recommended for mark-triggered stops and margin checks.</small></span></label>
             </div>
             <button class="secondary-button" id="downloadButton"><span>⇩</span> Download from Delta</button>
             <div class="download-status" id="downloadStatus" hidden><div class="download-status-head"><span class="status-dot"></span><strong id="downloadStatusTitle">Download in progress</strong><span id="downloadStatusTime"></span></div><p id="downloadStatusMessage">Starting…</p><div class="progress-bar indeterminate"><span></span></div></div>

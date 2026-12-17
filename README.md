@@ -8,7 +8,7 @@ The first exchange adapter targets **Delta Exchange India** public market data. 
 
 ## Capabilities
 
-- Clock-based rules: once, daily, or selected weekdays in an IANA timezone.
+- Clock-based rules: once, daily, or selected weekdays in Indian Standard Time.
 - Event triggers: completed-bar conditions and position-closed events.
 - Strategy condition tree: `all`, `any`, `not`, and comparison operators over time, underlying candles, portfolio, positions, variables, and close events.
 - Multi-leg option groups: calls / puts, long / short, atomic package entry.
@@ -17,7 +17,7 @@ The first exchange adapter targets **Delta Exchange India** public market data. 
 - Group-level max loss / profit / trailing protection and portfolio max loss / profit / trailing protection.
 - Delayed actions, close-event re-entry, strategy variables, partial closes, and max entries / concurrent groups.
 - Exchange fee model, GST, configurable slippage, option contract multiplier, quote-to-account FX scalar, margin utilization gate, and estimated short-option maintenance breach/liquidation.
-- European option expiry settlement using product settlement price when available; otherwise it tries to reconstruct the Delta 30-minute index TWAP from the full underlying minute sequence and labels it approximate.
+- Cash settlement at 17:30 IST using the exchange settlement price when available; otherwise it estimates intrinsic value from the prior 30 one-minute index closes and labels that approximation.
 - Reproducible result ledger: each fill and trade has timestamp, reason, fees, spot reference and contract symbol; warnings identify ambiguous candles, missing data and modeled approximations.
 - Delta India downloader: option product catalogue pagination, 2,000-candle request cap chunking, 1-minute traded candles, underlying index candles, optional mark candles, bounded concurrency and retries.
 
@@ -50,10 +50,11 @@ Defaults:
 - Base URL: `https://api.india.delta.exchange`
 - Underlyings: BTC, ETH
 - Resolution: 1 minute
-- Strike band: 20% outside the observed underlying low/high range (set `--strike-band 0` to include all listed strikes)
-- Mark-price candles: enabled by default (use `--no-mark` to skip them; mark data is recommended for mark-trigger stops and margin checks)
+- Every expiry in the window, with a near-spot call/put chain (ATM ± 6 listed strikes around that expiry's observed underlying range). Far OTM/ITM strikes are omitted because they are not required for ATM/OTM backtests.
+- Mark-price candles: enabled by default (use `--no-mark` to skip them; mark data is required for accurate mark-trigger stops and margin checks)
 - Concurrency: 2 requests at a time (change with `--concurrency 1` or another small value)
 - Output: `data/delta-options-90d/dataset.json`
+- Optional: `--chain-steps 8` for a wider per-expiry chain, `--max-symbols 120` only for a smoke-test budget, `--strike-band 0` to skip the coarse catalogue prefilter
 
 Optional arguments:
 
@@ -67,7 +68,7 @@ npm run data:download -- \
   --out data/custom/delta-options.json
 ```
 
-The downloader selects option contracts that are listed in the requested historical window and whose expiry falls on/after the requested start. Contract metadata comes from Delta's Products endpoint; minute candles are fetched separately for each option symbol and underlying index. It does not invent candles to fill API gaps. The data quality notes list absent candles and selected symbol coverage.
+The downloader includes every expiry in the requested window. For each expiry it keeps the near-spot call and put chain around that expiry's observed underlying range so ATM, 1-OTM and 2-OTM selectors can resolve. Contract metadata comes from Delta's Products endpoint; minute traded and mark candles are fetched for each selected symbol. It does not invent candles to fill API gaps.
 
 **Important historical-data check:** exchange product catalogues can change, and data availability / retention is controlled by Delta. Review the download summary and run the validator before using a dataset. A symbol with no option candles is listed in the dataset notes and cannot be used for entry.
 
@@ -228,7 +229,7 @@ Open `http://localhost:3000`. The UI supports:
 - Entry/exit schedules, expiry and strike selection, leg premium SL/TP/trailing controls, group P&L limits and execution assumptions.
 - Advanced strategy JSON inspection/editing.
 - Uploading normalized 1-minute `MarketDataset` JSON files.
-- Starting a bounded Delta India options download from the UI (default 30 days, 120 option symbols, BTC, mark candles enabled).
+- Starting a Delta India options download from the UI (default 30 days, BTC, mark candles enabled). The downloader includes every expiry in the window and the near-spot call/put chain needed for ATM/OTM backtests; you do not choose a symbol cap.
 - Running a backtest through the same `OptionsBacktester` TypeScript implementation used by the CLI.
 - Equity curve, trades/fills/warnings ledgers, plus JSON and CSV exports.
 
@@ -238,7 +239,7 @@ The app is one Node service; no separate frontend build or database is required.
 
 For Render, the included `render.yaml` configures a Node web service and a 10 GB persistent disk at `/var/data`. Both datasets and results are stored on that disk. Set or rotate `APP_TOKEN` in the host environment; when configured, the UI prompts for the token and sends it only in API request headers. The token is held in the current browser tab's memory, not local storage. For another host, use Node 22+, run `npm install && npm start`, and set `DATA_DIR` / `RESULTS_DIR` to persistent storage if datasets and results must survive restarts. See [HOSTING.md](HOSTING.md) for deployment steps.
 
-**Security note:** this is a research/testing interface, not a multi-user production service. Keep it behind an access token or private network. Backtest and data-download POST endpoints can consume significant CPU, memory, bandwidth and disk. Start with a low symbol cap, monitor storage, and do not expose an unprotected instance publicly.
+**Security note:** this is a research/testing interface, not a multi-user production service. Keep it behind an access token or private network. Backtest and data-download POST endpoints can consume significant CPU, memory, bandwidth and disk. Start with a 7- or 30-day lookback, monitor storage, and do not expose an unprotected instance publicly.
 
 ### Data format
 

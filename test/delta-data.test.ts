@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DeltaIndiaDataClient } from "../src/exchange/delta-data";
+import { DeltaIndiaDataClient, selectBacktestChain, selectSpreadInstruments } from "../src/exchange/delta-data";
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -183,4 +183,85 @@ test("full Delta download maps option metadata and fetches traded, mark and unde
   assert.ok(candleRequests.includes(".DEXBTUSD"));
   assert.ok(candleRequests.includes("C-BTC-100-181226"));
   assert.ok(candleRequests.includes("MARK:C-BTC-100-181226"));
+});
+
+test("backtest chain keeps every expiry and drops far OTM strikes", () => {
+  const expiryA = Date.UTC(2026, 5, 24, 12, 0, 0);
+  const expiryB = Date.UTC(2026, 5, 25, 12, 0, 0);
+  const make = (right: "call" | "put", strike: number, expiryAt: number) => ({
+    symbol: `${right === "call" ? "C" : "P"}-BTC-${strike}-${expiryAt}`,
+    underlying: "BTC",
+    right,
+    strike,
+    expiryAt,
+    contractMultiplier: 0.001,
+    tickSize: 0.1,
+    quoteCurrency: "USD",
+  });
+  const strikes = [80_000, 95_000, 100_000, 105_000, 120_000];
+  const instruments = [expiryA, expiryB].flatMap((expiryAt) =>
+    strikes.flatMap((strike) => [make("call", strike, expiryAt), make("put", strike, expiryAt)]),
+  );
+  const underlyingCandles = {
+    BTC: [
+      { timestamp: expiryA - 60_000, open: 100_000, high: 100_200, low: 99_800, close: 100_000 },
+      { timestamp: expiryA, open: 100_000, high: 100_000, low: 100_000, close: 100_000 },
+      { timestamp: expiryB, open: 100_000, high: 100_000, low: 100_000, close: 100_000 },
+    ],
+  };
+  const selected = selectBacktestChain(instruments, underlyingCandles, 1);
+  const byExpiry = new Map<number, typeof selected>();
+  for (const item of selected) {
+    const list = byExpiry.get(item.expiryAt) ?? [];
+    list.push(item);
+    byExpiry.set(item.expiryAt, list);
+  }
+  assert.equal(byExpiry.size, 2);
+  for (const members of byExpiry.values()) {
+    const memberStrikes = [...new Set(members.map((item) => item.strike))].sort((a, b) => a - b);
+    assert.deepEqual(memberStrikes, [95_000, 100_000, 105_000]);
+    assert.ok(members.some((item) => item.right === "call" && item.strike > 100_000));
+    assert.ok(members.some((item) => item.right === "put" && item.strike < 100_000));
+  }
+});
+
+test("an optional symbol budget still keeps a 1-OTM call and put on each retained expiry", () => {
+  const expiryA = Date.UTC(2026, 5, 24, 12, 0, 0);
+  const expiryB = Date.UTC(2026, 5, 25, 12, 0, 0);
+  const expiryC = Date.UTC(2026, 5, 26, 12, 0, 0);
+  const make = (right: "call" | "put", strike: number, expiryAt: number) => ({
+    symbol: `${right === "call" ? "C" : "P"}-BTC-${strike}-${expiryAt}`,
+    underlying: "BTC",
+    right,
+    strike,
+    expiryAt,
+    contractMultiplier: 0.001,
+    tickSize: 0.1,
+    quoteCurrency: "USD",
+  });
+  const instruments = [expiryA, expiryB, expiryC].flatMap((expiryAt) =>
+    [90_000, 100_000, 110_000].flatMap((strike) => [make("call", strike, expiryAt), make("put", strike, expiryAt)]),
+  );
+  const underlyingCandles = {
+    BTC: [
+      { timestamp: expiryA, open: 100_000, high: 100_000, low: 100_000, close: 100_000 },
+      { timestamp: expiryB, open: 100_000, high: 100_000, low: 100_000, close: 100_000 },
+      { timestamp: expiryC, open: 100_000, high: 100_000, low: 100_000, close: 100_000 },
+    ],
+  };
+  const selected = selectSpreadInstruments(instruments, 6, underlyingCandles, 1);
+  assert.equal(selected.length, 6);
+  const byExpiry = new Map<number, typeof selected>();
+  for (const item of selected) {
+    const list = byExpiry.get(item.expiryAt) ?? [];
+    list.push(item);
+    byExpiry.set(item.expiryAt, list);
+  }
+  assert.equal(byExpiry.size, 3);
+  for (const members of byExpiry.values()) {
+    const call = members.find((item) => item.right === "call");
+    const put = members.find((item) => item.right === "put");
+    assert.ok(call && call.strike > 100_000);
+    assert.ok(put && put.strike < 100_000);
+  }
 });

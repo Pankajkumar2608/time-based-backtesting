@@ -18,10 +18,16 @@ export interface DeltaDownloadOptions {
   fetcher?: typeof fetch;
   includeMarkPrice?: boolean;
   strikeBandPct?: number;
+  /** Optional smoke-test budget. 0 / omitted keeps the full backtest chain. */
   maxSymbols?: number;
+  /** Listed strikes to keep on each side of an expiry's observed spot range. */
+  chainSteps?: number;
   concurrency?: number;
   onProgress?: (message: string) => void;
 }
+
+export const DEFAULT_CHAIN_STEPS = 6;
+const WEEK_MS = 7 * 86_400_000;
 
 interface DeltaEnvelope<T> {
   success?: boolean;
@@ -243,10 +249,14 @@ export async function downloadDeltaIndiaOptions(options: DeltaDownloadOptions): 
     .map(({ raw, parsed }) => toInstrument(raw, parsed))
     .sort((a, b) => a.expiryAt - b.expiryAt || a.strike - b.strike || a.right.localeCompare(b.right));
   const maxSymbols = options.maxSymbols ?? 0;
-  const selected = maxSymbols > 0 ? selectSpreadInstruments(instruments, maxSymbols) : instruments;
+  const chainSteps = options.chainSteps ?? DEFAULT_CHAIN_STEPS;
+  const selected = selectSpreadInstruments(instruments, maxSymbols, underlyingCandles, chainSteps);
   if (!selected.length) throw new Error("No option products remain after the underlying, date and strike filters");
-
-  progress(`Downloading ${selected.length} option contracts at ${options.concurrency ?? 2} concurrent request(s)…`);
+  const selectedExpiries = new Set(selected.map((instrument) => instrument.expiryAt)).size;
+  const listedExpiries = new Set(instruments.map((instrument) => instrument.expiryAt)).size;
+  progress(
+    `Backtest chain: ${selected.length} contracts across ${selectedExpiries} expiries (ATM ±${chainSteps} listed strikes around each expiry's spot range). Downloading at ${options.concurrency ?? 2} concurrent request(s)…`,
+  );
   const optionCandles: Record<string, Candle[]> = {};
   const markCandles: Record<string, Candle[]> = {};
   let completed = 0;
@@ -292,7 +302,11 @@ export async function downloadDeltaIndiaOptions(options: DeltaDownloadOptions): 
       missingMinuteCount,
       notes: [
         `Product catalogue returned ${rawProducts.length} option records; ${products.length} matched requested underlyings and range.`,
-        `Selected ${selected.length} option symbols from ${instruments.length} after strike filter${maxSymbols > 0 ? ` (maxSymbols=${maxSymbols})` : " (no symbol cap)"}.`,
+        `Selected ${selected.length} option symbols from ${instruments.length} listed contracts, covering ${selectedExpiries} of ${listedExpiries} expiries with a near-spot call/put chain (ATM ±${chainSteps} listed strikes around each expiry's observed underlying range).`,
+        maxSymbols > 0
+          ? `An optional maxSymbols=${maxSymbols} budget was applied after building the chain.`
+          : "No symbol cap was applied; every expiry in the window is included.",
+        "Far OTM/ITM strikes outside that per-expiry chain are omitted because they are not required for ATM/OTM/straddle/strangle selection.",
         `${noDataSymbols.length} selected contracts returned no traded-price candles${noDataSymbols.length ? `: ${noDataSymbols.slice(0, 30).join(", ")}` : ""}.`,
         "Historical index candles use the Delta index symbols configured for each underlying (BTC defaults to .DEXBTUSD).",
         "Missing option minutes are not forward-filled in the source dataset; the engine carries the last known close for MTM only and warns.",
@@ -331,7 +345,6 @@ function toInstrument(raw: ProductRecord, parsed: NonNullable<ReturnType<typeof 
     maintenanceMarginRate: percentToRate(raw.maintenance_margin),
     makerFeeRate: numeric(raw.maker_commission_rate) ?? 0.0001,
     takerFeeRate: numeric(raw.taker_commission_rate) ?? 0.0001,
-    raw: { ...raw },
   };
 }
 
@@ -377,13 +390,164 @@ function parseTimestamp(value: unknown): number | undefined {
   return undefined;
 }
 
-function selectSpreadInstruments(instruments: OptionInstrument[], maxSymbols: number): OptionInstrument[] {
-  if (instruments.length <= maxSymbols) return instruments;
-  const picked: OptionInstrument[] = [];
-  for (let index = 0; index < maxSymbols; index += 1) {
-    picked.push(instruments[Math.floor((index * instruments.length) / maxSymbols)]!);
+/** Full near-spot call/put chain for every expiry. `maxSymbols` 0 keeps the whole chain. */
+export function selectSpreadInstruments(
+  instruments: OptionInstrument[],
+  maxSymbols: number,
+  underlyingCandles: Record<string, Candle[]> = {},
+  chainSteps: number = DEFAULT_CHAIN_STEPS,
+): OptionInstrument[] {
+  const chain = selectBacktestChain(instruments, underlyingCandles, chainSteps);
+  if (!maxSymbols || chain.length <= maxSymbols) return chain;
+  return selectBudgetedPairs(chain, maxSymbols, underlyingCandles);
+}
+
+export function selectBacktestChain(
+  instruments: OptionInstrument[],
+  underlyingCandles: Record<string, Candle[]> = {},
+  chainSteps: number = DEFAULT_CHAIN_STEPS,
+): OptionInstrument[] {
+  const steps = Math.max(1, Math.min(20, Math.floor(chainSteps)));
+  const selected: OptionInstrument[] = [];
+  for (const members of groupByExpiry(instruments)) {
+    const expiryAt = members[0]!.expiryAt;
+    const candles = underlyingCandles[members[0]!.underlying] ?? [];
+    const launch = Math.min(...members.map((item) => item.launchTime ?? expiryAt - WEEK_MS));
+    const range = candleRange(candles, launch, expiryAt)
+      ?? closeRange(lastCloseAtOrBefore(candles, expiryAt) ?? medianStrike(members));
+    const strikes = [...new Set(members.map((item) => item.strike))].sort((a, b) => a - b);
+    const lowIndex = nearestStrikeIndex(strikes, range.low);
+    const highIndex = nearestStrikeIndex(strikes, range.high);
+    const from = Math.max(0, lowIndex - steps);
+    const to = Math.min(strikes.length - 1, highIndex + steps);
+    const keep = new Set(strikes.slice(from, to + 1));
+    for (const instrument of members) {
+      if (keep.has(instrument.strike)) selected.push(instrument);
+    }
   }
-  return picked;
+  return selected.sort((a, b) => a.expiryAt - b.expiryAt || a.strike - b.strike || a.right.localeCompare(b.right));
+}
+
+function selectBudgetedPairs(
+  instruments: OptionInstrument[],
+  maxSymbols: number,
+  underlyingCandles: Record<string, Candle[]>,
+): OptionInstrument[] {
+  const groupList = groupByExpiry(instruments);
+  const pairSlots = Math.max(1, Math.min(groupList.length, Math.floor(maxSymbols / 2)));
+  const chosenGroups = evenlyPick(groupList, pairSlots);
+  const rankedByGroup = chosenGroups.map((members) => {
+    const spot = lastCloseAtOrBefore(underlyingCandles[members[0]!.underlying] ?? [], members[0]!.expiryAt)
+      ?? medianStrike(members);
+    return rankChain(members, spot);
+  });
+  const selected: OptionInstrument[] = [];
+  const seen = new Set<string>();
+  const take = (instrument: OptionInstrument | undefined): boolean => {
+    if (!instrument || seen.has(instrument.symbol) || selected.length >= maxSymbols) return false;
+    seen.add(instrument.symbol);
+    selected.push(instrument);
+    return true;
+  };
+  for (const ranked of rankedByGroup) {
+    take(ranked[0]);
+    take(ranked[1]);
+  }
+  let depth = 2;
+  while (selected.length < maxSymbols) {
+    let added = false;
+    for (const ranked of rankedByGroup) {
+      if (take(ranked[depth])) added = true;
+      if (selected.length >= maxSymbols) break;
+    }
+    if (!added) break;
+    depth += 1;
+  }
+  return selected.sort((a, b) => a.expiryAt - b.expiryAt || a.strike - b.strike || a.right.localeCompare(b.right));
+}
+
+function groupByExpiry(instruments: OptionInstrument[]): OptionInstrument[][] {
+  const groups = new Map<string, OptionInstrument[]>();
+  for (const instrument of instruments) {
+    const key = `${instrument.underlying}|${instrument.expiryAt}`;
+    const list = groups.get(key) ?? [];
+    list.push(instrument);
+    groups.set(key, list);
+  }
+  return [...groups.values()].sort((a, b) => {
+    const left = a[0]!;
+    const right = b[0]!;
+    return left.expiryAt - right.expiryAt || left.underlying.localeCompare(right.underlying);
+  });
+}
+
+function candleRange(candles: Candle[], startAt: number, endAt: number): { low: number; high: number } | undefined {
+  let low = Number.POSITIVE_INFINITY;
+  let high = Number.NEGATIVE_INFINITY;
+  for (const candle of candles) {
+    if (candle.timestamp < startAt || candle.timestamp > endAt) continue;
+    low = Math.min(low, candle.low);
+    high = Math.max(high, candle.high);
+  }
+  return Number.isFinite(low) && Number.isFinite(high) ? { low, high } : undefined;
+}
+
+function closeRange(spot: number): { low: number; high: number } {
+  return { low: spot, high: spot };
+}
+
+function nearestStrikeIndex(strikes: number[], spot: number): number {
+  if (!strikes.length) return 0;
+  return strikes.reduce((best, value, index) =>
+    Math.abs(value - spot) < Math.abs(strikes[best]! - spot) ? index : best, 0);
+}
+
+function rankChain(instruments: OptionInstrument[], spot: number): OptionInstrument[] {
+  const calls = instruments.filter((item) => item.right === "call").sort((a, b) => a.strike - b.strike);
+  const puts = instruments.filter((item) => item.right === "put").sort((a, b) => a.strike - b.strike);
+  const closest = (items: OptionInstrument[]): OptionInstrument | undefined => {
+    if (!items.length) return undefined;
+    return items.reduce((best, item) =>
+      Math.abs(item.strike - spot) < Math.abs(best.strike - spot) ? item : best);
+  };
+  const ranked: OptionInstrument[] = [];
+  const push = (item: OptionInstrument | undefined): void => {
+    if (item && !ranked.some((existing) => existing.symbol === item.symbol)) ranked.push(item);
+  };
+  push(calls.find((item) => item.strike > spot));
+  push([...puts].reverse().find((item) => item.strike < spot));
+  push(closest(calls));
+  push(closest(puts));
+  for (const item of [...calls, ...puts].sort((a, b) => Math.abs(a.strike - spot) - Math.abs(b.strike - spot))) {
+    push(item);
+  }
+  return ranked;
+}
+
+function lastCloseAtOrBefore(candles: Candle[], timestamp: number): number | undefined {
+  let low = 0;
+  let high = candles.length - 1;
+  let answer = -1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    if (candles[mid]!.timestamp <= timestamp) {
+      answer = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return answer < 0 ? undefined : candles[answer]!.close;
+}
+
+function medianStrike(instruments: OptionInstrument[]): number {
+  const strikes = [...new Set(instruments.map((item) => item.strike))].sort((a, b) => a - b);
+  return strikes[Math.floor(strikes.length / 2)] ?? 0;
+}
+
+function evenlyPick<T>(items: T[], count: number): T[] {
+  if (count >= items.length) return items;
+  return Array.from({ length: count }, (_, index) => items[Math.floor((index * items.length) / count)]!);
 }
 
 function withinStrikeBand(
@@ -428,5 +592,8 @@ function validateDownloadOptions(options: DeltaDownloadOptions): void {
   }
   if (options.maxSymbols !== undefined && (!Number.isInteger(options.maxSymbols) || options.maxSymbols < 0)) {
     throw new RangeError("maxSymbols must be a non-negative integer; 0 means no cap");
+  }
+  if (options.chainSteps !== undefined && (!Number.isInteger(options.chainSteps) || options.chainSteps < 1 || options.chainSteps > 20)) {
+    throw new RangeError("chainSteps must be an integer between 1 and 20");
   }
 }

@@ -139,6 +139,54 @@ test("a missing leg candle rejects the entire multi-leg package atomically", () 
   assert.ok(result.warnings.some((warning) => warning.code === "NO_MATCHING_OPTION" || warning.code === "MISSING_OPTION_CANDLE"));
 });
 
+test("a multi-leg package does not pair a call and put from different expiries", () => {
+  const nearExpiry = zonedDateTimeToEpoch("2026-12-16", "17:30", TZ);
+  const farExpiry = zonedDateTimeToEpoch("2026-12-18", "17:30", TZ);
+  const call = instrument("C-BTC-105-161226", "call", 105, nearExpiry);
+  const put = instrument("P-BTC-95-181226", "put", 95, farExpiry);
+  const dataset = baseDataset({
+    [call.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 8)),
+    [put.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 8)),
+  }, [call, put]);
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{
+      type: "open_position",
+      groupId: "strangle",
+      legs: [
+        { id: "call", side: "sell", contracts: 1, selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "otm", steps: 1 } } },
+        { id: "put", side: "sell", contracts: 1, selector: { underlying: "BTC", right: "put", expiry: { kind: "nearest" }, strike: { kind: "otm", steps: 1 } } },
+      ],
+    }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills.length, 0);
+  assert.ok(result.warnings.some((warning) => warning.code === "NO_COMMON_EXPIRY"));
+});
+
+test("1-OTM miss names the loaded strikes and spot", () => {
+  const call = instrument("C-BTC-90-181226", "call", 90);
+  const dataset = baseDataset({
+    [call.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 12)),
+  }, [call]);
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "otm", legs: [{
+      id: "call", side: "sell", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "otm", steps: 1 } },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills.length, 0);
+  const warning = result.warnings.find((item) => item.code === "NO_MATCHING_OPTION");
+  assert.ok(warning?.message.includes("strike > spot"));
+  assert.ok(warning?.message.includes("90"));
+});
+
 test("stop wins when a one-minute OHLC bar contains both stop and target", () => {
   const call = instrument("C-BTC-100-181226", "call", 100);
   const options: Candle[] = [candle(t0, 100, 120, 80, 105)];
@@ -161,7 +209,7 @@ test("stop wins when a one-minute OHLC bar contains both stop and target", () =>
   assert.ok(result.warnings.some((warning) => warning.code === "AMBIGUOUS_INTRABAR_STOP_TARGET"));
 });
 
-test("European option expires at Delta 17:30 IST using supplied exchange settlement price", () => {
+test("option expires at Delta 17:30 IST using supplied exchange settlement price", () => {
   const expiryAt = zonedDateTimeToEpoch("2026-12-16", "17:30", TZ);
   const start = expiryAt - 30 * 60_000;
   const option = instrument("C-BTC-100-161226", "call", 100, expiryAt, 20);

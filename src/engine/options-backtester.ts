@@ -118,7 +118,13 @@ export class OptionsBacktester {
       throw new Error("No underlying index candles exist in the requested backtest range");
     }
     if (timeline[0]! > strategy.startAt + MINUTE_MS) {
-      state.warnings.push({ code: "DATA_START_GAP", message: "First underlying candle is more than one minute after the requested start." });
+      const lagMinutes = Math.round((timeline[0]! - strategy.startAt) / MINUTE_MS);
+      const start = localClockParts(strategy.startAt, strategy.timezone);
+      const first = localClockParts(timeline[0]!, strategy.timezone);
+      state.warnings.push({
+        code: "DATA_START_GAP",
+        message: `First underlying candle is ${lagMinutes} minute(s) after the requested start (${start.date} ${padClock(start.hour)}:${padClock(start.minute)} → ${first.date} ${padClock(first.hour)}:${padClock(first.minute)} ${strategy.timezone}).`,
+      });
     }
 
     for (const timestamp of timeline) {
@@ -346,6 +352,7 @@ export class OptionsBacktester {
     // Resolve the entire multi-leg package before creating any fills: no accidental one-leg partial package.
     const resolved: Array<{ definition: OptionLegDefinition; instrument: OptionInstrument; candle: Candle; spot: number }> = [];
     const seenLegIds = new Set<string>();
+    const spots: number[] = [];
     for (const leg of legDefinitions) {
       if (seenLegIds.has(leg.id)) throw new Error(`Duplicate leg id in position group ${groupId}: ${leg.id}`);
       seenLegIds.add(leg.id);
@@ -356,9 +363,24 @@ export class OptionsBacktester {
         this.warn(state, "MISSING_UNDERLYING_PRICE", `No underlying index price available for ${leg.selector.underlying}; package ${groupId} was not opened.`, timestamp);
         return;
       }
-      const instrument = this.selectInstrument(leg, timestamp, spot, market, strategy);
+      spots.push(spot);
+    }
+    const commonExpiry = this.commonPackageExpiry(legDefinitions, spots, timestamp, market, strategy);
+    if (commonExpiry === undefined) {
+      const miss = legDefinitions.find((leg, index) =>
+        this.matchingExpiries(leg, timestamp, spots[index]!, market, strategy).length === 0);
+      if (miss) {
+        this.warn(state, "NO_MATCHING_OPTION", this.describeSelectorMiss(miss, timestamp, spots[legDefinitions.indexOf(miss)]!, market, strategy, groupId), timestamp);
+      } else {
+        this.warn(state, "NO_COMMON_EXPIRY", `No single expiry had a matching contract for every leg; package ${groupId} was not opened. The engine does not combine a call and put from different expiries.`, timestamp);
+      }
+      return;
+    }
+    for (const [index, leg] of legDefinitions.entries()) {
+      const spot = spots[index]!;
+      const instrument = this.selectInstrument(leg, timestamp, spot, market, strategy, commonExpiry);
       if (!instrument) {
-        this.warn(state, "NO_MATCHING_OPTION", `No loaded ${leg.selector.right} contract matched selector for ${leg.selector.underlying}; package ${groupId} was not opened.`, timestamp);
+        this.warn(state, "NO_MATCHING_OPTION", this.describeSelectorMiss(leg, timestamp, spot, market, strategy, groupId, commonExpiry), timestamp);
         return;
       }
       let candle = market.candle("traded", instrument.symbol, timestamp);
@@ -454,33 +476,16 @@ export class OptionsBacktester {
     spot: number,
     market: MarketDataBook,
     strategy: BacktestStrategy,
+    lockedExpiryAt?: number,
   ): OptionInstrument | undefined {
     const { selector } = leg;
     const expirySelector = selector.expiry;
     const allowMarkFallback = strategy.execution?.missingOptionCandle === "carry_last_mark_and_warn";
-    const candidates = market.instruments(selector.underlying)
-      .filter((instrument) => instrument.right === selector.right && instrument.expiryAt > timestamp)
-      .filter((instrument) =>
-        market.candle("traded", instrument.symbol, timestamp) !== undefined
-        || (allowMarkFallback && (
-          market.candle("mark", instrument.symbol, timestamp) !== undefined
-          || market.candleAtOrBefore("mark", instrument.symbol, timestamp) !== undefined
-        )),
-      );
+    const candidates = this.quotedCandidates(leg, timestamp, market, strategy);
     const expiryGroups = [...new Set(candidates.map((instrument) => instrument.expiryAt))].sort((a, b) => a - b);
-    let expiryAt: number | undefined;
-    switch (expirySelector.kind) {
-      case "nearest": expiryAt = expiryGroups[0]; break;
-      case "second_nearest": expiryAt = expiryGroups[1]; break;
-      case "exact": {
-        expiryAt = expiryGroups.find((expiry) => localClockParts(expiry, strategy.timezone).date === expirySelector.date);
-        break;
-      }
-      case "at_least_days": {
-        expiryAt = expiryGroups.find((expiry) => expiry >= timestamp + expirySelector.days * 86_400_000);
-        break;
-      }
-    }
+    const expiryAt = lockedExpiryAt !== undefined
+      ? (expiryGroups.includes(lockedExpiryAt) ? lockedExpiryAt : undefined)
+      : this.pickExpiry(expirySelector, expiryGroups, timestamp, strategy);
     if (expiryAt === undefined) return undefined;
     const expiryCandidates = candidates.filter((instrument) => instrument.expiryAt === expiryAt);
     const strikeSelector = selector.strike;
@@ -543,6 +548,106 @@ export class OptionsBacktester {
     }
     if (strike === undefined) return undefined;
     return candidates.find((instrument) => instrument.expiryAt === expiryAt && instrument.strike === strike);
+  }
+
+  private quotedCandidates(
+    leg: OptionLegDefinition,
+    timestamp: number,
+    market: MarketDataBook,
+    strategy: BacktestStrategy,
+  ): OptionInstrument[] {
+    const allowMarkFallback = strategy.execution?.missingOptionCandle === "carry_last_mark_and_warn";
+    return market.instruments(leg.selector.underlying)
+      .filter((instrument) => instrument.right === leg.selector.right && instrument.expiryAt > timestamp)
+      .filter((instrument) =>
+        market.candle("traded", instrument.symbol, timestamp) !== undefined
+        || (allowMarkFallback && (
+          market.candle("mark", instrument.symbol, timestamp) !== undefined
+          || market.candleAtOrBefore("mark", instrument.symbol, timestamp) !== undefined
+        )),
+      );
+  }
+
+  private pickExpiry(
+    expirySelector: OptionLegDefinition["selector"]["expiry"],
+    expiryGroups: number[],
+    timestamp: number,
+    strategy: BacktestStrategy,
+  ): number | undefined {
+    switch (expirySelector.kind) {
+      case "nearest": return expiryGroups[0];
+      case "second_nearest": return expiryGroups[1];
+      case "exact":
+        return expiryGroups.find((expiry) => localClockParts(expiry, strategy.timezone).date === expirySelector.date);
+      case "at_least_days":
+        return expiryGroups.find((expiry) => expiry >= timestamp + expirySelector.days * 86_400_000);
+    }
+  }
+
+  private matchingExpiries(
+    leg: OptionLegDefinition,
+    timestamp: number,
+    spot: number,
+    market: MarketDataBook,
+    strategy: BacktestStrategy,
+  ): number[] {
+    const groups = [...new Set(this.quotedCandidates(leg, timestamp, market, strategy).map((item) => item.expiryAt))]
+      .sort((a, b) => a - b);
+    return groups.filter((expiryAt) => this.selectInstrument(leg, timestamp, spot, market, strategy, expiryAt) !== undefined);
+  }
+
+  private commonPackageExpiry(
+    legs: OptionLegDefinition[],
+    spots: number[],
+    timestamp: number,
+    market: MarketDataBook,
+    strategy: BacktestStrategy,
+  ): number | undefined {
+    const lists = legs.map((leg, index) => this.matchingExpiries(leg, timestamp, spots[index]!, market, strategy));
+    if (lists.some((list) => list.length === 0)) return undefined;
+    let common = lists[0] ?? [];
+    for (const list of lists.slice(1)) {
+      const allowed = new Set(list);
+      common = common.filter((expiry) => allowed.has(expiry));
+    }
+    return this.pickExpiry(legs[0]!.selector.expiry, common, timestamp, strategy);
+  }
+
+  private describeSelectorMiss(
+    leg: OptionLegDefinition,
+    timestamp: number,
+    spot: number,
+    market: MarketDataBook,
+    strategy: BacktestStrategy,
+    groupId: string,
+    lockedExpiryAt?: number,
+  ): string {
+    const { selector } = leg;
+    const clock = localClockParts(timestamp, strategy.timezone);
+    const when = `${clock.date} ${padClock(clock.hour)}:${padClock(clock.minute)}`;
+    const listed = market.instruments(selector.underlying)
+      .filter((instrument) => instrument.right === selector.right && instrument.expiryAt > timestamp);
+    const quoted = this.quotedCandidates(leg, timestamp, market, strategy);
+    if (!listed.length) {
+      return `No loaded ${selector.right} contract for ${selector.underlying} after ${when}; package ${groupId} was not opened.`;
+    }
+    if (!quoted.length) {
+      return `No ${selector.right} for ${selector.underlying} had a usable candle at ${when}; ${listed.length} listed contract(s) had no quote. Package ${groupId} was not opened.`;
+    }
+    const expiryGroups = [...new Set(quoted.map((item) => item.expiryAt))].sort((a, b) => a - b);
+    const expiryAt = lockedExpiryAt ?? this.pickExpiry(selector.expiry, expiryGroups, timestamp, strategy);
+    if (expiryAt === undefined) {
+      return `No ${selector.expiry.kind} expiry among ${expiryGroups.length} quoted ${selector.right}(s) for ${selector.underlying} at ${when}; package ${groupId} was not opened.`;
+    }
+    const expiryDate = localClockParts(expiryAt, strategy.timezone).date;
+    const strikes = [...new Set(quoted.filter((item) => item.expiryAt === expiryAt).map((item) => item.strike))]
+      .sort((a, b) => a - b);
+    const shown = strikes.length > 8 ? `${strikes.slice(0, 8).join(", ")}…` : strikes.join(", ");
+    if (selector.strike.kind === "otm") {
+      const needed = selector.right === "call" ? `strike > spot ${formatSpot(spot)}` : `strike < spot ${formatSpot(spot)}`;
+      return `Nearest expiry ${expiryDate} has ${selector.right} strikes [${shown || "none"}] but none satisfy 1-OTM (${needed}); package ${groupId} was not opened.`;
+    }
+    return `No loaded ${selector.right} contract matched selector for ${selector.underlying} on ${expiryDate} (spot ${formatSpot(spot)}, strikes [${shown || "none"}]); package ${groupId} was not opened.`;
   }
 
   private processIntrabarRisk(
@@ -1159,18 +1264,19 @@ export class OptionsBacktester {
 
   private assumptions(dataset: MarketDataset, strategy: BacktestStrategy): string[] {
     const assumptions = [
-      "All timestamps are UTC epoch milliseconds; scheduled strategy rules use their configured IANA timezone.",
+      "Clock times are Indian Standard Time. Delta India options cash-settle at 17:30 IST; there is no early exercise.",
       "Scheduled market orders fill at the opening price of the matching 1-minute candle plus configured adverse slippage and tick rounding.",
-      "Intrabar stop/target ordering cannot be inferred from OHLC; stop-first is the default conservative tie-breaker.",
-      "Delta India options fee defaults: 0.010% of underlying notional, capped at 3.5% of premium, plus 18% GST; supply dated fee overrides if the schedule changed.",
-      "Delta options are European and settle at 17:30 Asia/Kolkata; if the exchange's settlement_price is absent, the engine estimates intrinsic settlement from the prior 30 one-minute index closes.",
-      "Short-option initial margin uses instrument metadata when supplied, otherwise index * configured rate (default 0.5%) + option mark premium; maintenance margin uses product metadata or configured rate (Delta base reference 0.25%) + option mark premium.",
-      "Delta's portfolio margin scaling, cross-position offsets, liquidation sequencing and ADL are not fully reproduced; maintenance-triggered closes are estimates.",
-      "All quoted premiums, P&L and fees are converted to account currency using margin.quoteToAccountFx (default 1.0). A fixed FX scalar is an approximation; use USD account currency or supply a representative rate when testing INR-settled accounts.",
-      "The engine is a historical simulator, not a guarantee of executable fills; candle liquidity, queue position and market impact beyond configured slippage are not known.",
+      "Intrabar stop/target ordering cannot be inferred from 1-minute OHLC; stop-first is the default conservative tie-breaker.",
+      "Delta India options fee defaults: 0.010% of underlying notional, capped at 3.5% of premium, plus 18% GST.",
+      "Expiry uses the exchange settlement_price when present. If it is absent, the engine estimates intrinsic value from the prior 30 one-minute index closes and labels that approximation.",
+      "Short-option initial margin uses product metadata when supplied, otherwise index × 0.5% + mark premium; maintenance uses metadata or index × 0.25% + mark premium.",
+      "Delta's portfolio margin offsets, liquidation sequence and ADL are not reproduced; maintenance-triggered closes are estimates.",
+      "This is a historical simulator on 1-minute candles, not live order-book matching.",
     ];
     if (dataset.source !== "delta") assumptions.push("Dataset source is not Delta historical data; results are only as realistic as the supplied custom/synthetic candles.");
-    if (strategy.margin?.quoteToAccountFx === undefined) assumptions.push("Margin conversion defaults to 1.0; set margin.quoteToAccountFx to convert quote-currency margin into account currency.");
+    if (strategy.margin?.quoteToAccountFx !== undefined && strategy.margin.quoteToAccountFx !== 1) {
+      assumptions.push(`P&L is scaled by quoteToAccountFx=${strategy.margin.quoteToAccountFx}.`);
+    }
     return assumptions;
   }
 }
@@ -1186,6 +1292,14 @@ function collectActionUnderlyings(actions: StrategyAction[]): string[] {
     }
   }
   return symbols;
+}
+
+function padClock(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function formatSpot(value: number): string {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1);
 }
 
 function validateGroupRisk(risk: GroupRiskControl | undefined, groupId: string): void {
