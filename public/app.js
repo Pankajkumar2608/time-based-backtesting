@@ -416,7 +416,7 @@
       execution: {
         slippageBps: Math.max(0, Number($("slippage").value || 0)),
         stopAndTargetConflict: $("conflict").value,
-        missingOptionCandle: "reject_entry_and_warn",
+        missingOptionCandle: $("missingEntryCandle").value,
         defaultLiquidity: $("liquidity").value,
       },
       margin: {
@@ -647,8 +647,15 @@
       state.result = result;
       renderResults(result);
       setActiveTab("results");
-      $("runHint").textContent = `Completed in ${result.runtimeMs} ms.`;
-      toast(`Backtest complete · ${result.totalTrades} closed trades.`);
+      $("runHint").textContent = result.totalTrades === 0 && result.warnings?.length
+        ? `0 trades: ${result.warnings[0].message}`
+        : `Completed in ${result.runtimeMs} ms.`;
+      toast(
+        result.totalTrades === 0 && result.warnings?.length
+          ? `0 trades · ${result.warnings[0].code}: ${result.warnings[0].message}`
+          : `Backtest complete · ${result.totalTrades} closed trades.`,
+        result.totalTrades === 0 && result.warnings?.length ? "warning" : undefined,
+      );
     } catch (error) {
       $("runHint").textContent = error.message;
       toast(error.message, "error");
@@ -686,12 +693,13 @@
     $("tradeCount").textContent = String(result.trades?.length || 0);
     $("fillCount").textContent = String(result.fills?.length || 0);
     $("warningCount").textContent = String(result.warnings?.length || 0);
-    renderLedger("trades");
+    const initialLedger = !(result.trades?.length) && result.warnings?.length ? "warnings" : "trades";
+    renderLedger(initialLedger);
     renderAssumptions(result);
     $("downloadResultJson").disabled = false;
     $("downloadTradesCsv").disabled = !(result.trades?.length);
-    state.activeLedger = "trades";
-    $$("[data-ledger]").forEach((button) => button.classList.toggle("active", button.dataset.ledger === "trades"));
+    state.activeLedger = initialLedger;
+    $$("[data-ledger]").forEach((button) => button.classList.toggle("active", button.dataset.ledger === initialLedger));
   }
 
   function renderEquityChart(points, startingCapital) {

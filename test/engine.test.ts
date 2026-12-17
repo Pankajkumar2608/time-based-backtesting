@@ -752,3 +752,44 @@ test("absolute option-premium stop-loss closes a long option at its configured p
   assert.equal(result.trades[0]?.exitReason, "stop_loss");
   assert.equal(result.trades[0]?.exitPrice, 90);
 });
+
+test("carry_last_mark_and_warn falls back to mark candle when traded entry candle is missing", () => {
+  const shortCall = instrument("C-BTC-100-181226", "call", 100);
+  const longCall = instrument("C-BTC-110-181226", "call", 110);
+  const dataset = baseDataset(
+    {
+      [shortCall.symbol]: [candle(t0, 50), candle(t0 + 60_000, 48)],
+      [longCall.symbol]: [candle(t0 + 60_000, 20)],
+    },
+    [shortCall, longCall],
+    3,
+  );
+  dataset.markCandles = {
+    [shortCall.symbol]: [candle(t0, 50), candle(t0 + 60_000, 48)],
+    [longCall.symbol]: [candle(t0, 22), candle(t0 + 60_000, 20)],
+  };
+  const strategy = baseStrategy(t0, t0 + 2 * 60_000);
+  strategy.execution = { ...strategy.execution, missingOptionCandle: "carry_last_mark_and_warn" };
+  strategy.rules = [
+    {
+      id: "entry",
+      trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+      actions: [{
+        type: "open_position",
+        groupId: "bear-call",
+        legs: [
+          { id: "short", side: "sell", contracts: 1, selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } } },
+          { id: "long", side: "buy", contracts: 1, selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "otm", steps: 1 } } },
+        ],
+      }],
+    },
+    {
+      id: "exit",
+      trigger: { type: "time", at: "09:01", timezone: TZ, frequency: "once" },
+      actions: [{ type: "close_position", groupId: "bear-call" }],
+    },
+  ];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.trades.length, 2);
+  assert.ok(result.warnings.some((w) => w.code === "MARK_FALLBACK_ENTRY" && w.symbol === longCall.symbol));
+});

@@ -361,7 +361,14 @@ export class OptionsBacktester {
         this.warn(state, "NO_MATCHING_OPTION", `No loaded ${leg.selector.right} contract matched selector for ${leg.selector.underlying}; package ${groupId} was not opened.`, timestamp);
         return;
       }
-      const candle = market.candle("traded", instrument.symbol, timestamp);
+      let candle = market.candle("traded", instrument.symbol, timestamp);
+      if (!candle && strategy.execution?.missingOptionCandle === "carry_last_mark_and_warn") {
+        candle = market.candle("mark", instrument.symbol, timestamp)
+          ?? market.candleAtOrBefore("mark", instrument.symbol, timestamp);
+        if (candle) {
+          this.warn(state, "MARK_FALLBACK_ENTRY", `No traded-price candle for ${instrument.symbol} at entry; used mark-price candle fallback.`, timestamp, instrument.symbol);
+        }
+      }
       if (!candle) {
         this.warn(state, "MISSING_OPTION_CANDLE", `No traded-price candle for ${instrument.symbol} at entry; package ${groupId} was not opened.`, timestamp, instrument.symbol);
         return;
@@ -450,9 +457,16 @@ export class OptionsBacktester {
   ): OptionInstrument | undefined {
     const { selector } = leg;
     const expirySelector = selector.expiry;
+    const allowMarkFallback = strategy.execution?.missingOptionCandle === "carry_last_mark_and_warn";
     const candidates = market.instruments(selector.underlying)
       .filter((instrument) => instrument.right === selector.right && instrument.expiryAt > timestamp)
-      .filter((instrument) => market.candle("traded", instrument.symbol, timestamp) !== undefined);
+      .filter((instrument) =>
+        market.candle("traded", instrument.symbol, timestamp) !== undefined
+        || (allowMarkFallback && (
+          market.candle("mark", instrument.symbol, timestamp) !== undefined
+          || market.candleAtOrBefore("mark", instrument.symbol, timestamp) !== undefined
+        )),
+      );
     const expiryGroups = [...new Set(candidates.map((instrument) => instrument.expiryAt))].sort((a, b) => a - b);
     let expiryAt: number | undefined;
     switch (expirySelector.kind) {
@@ -473,7 +487,14 @@ export class OptionsBacktester {
     if (strikeSelector.kind === "premium") {
       const targetPremium = strikeSelector.target;
       const ranked = expiryCandidates
-        .map((instrument) => ({ instrument, candle: market.candle("traded", instrument.symbol, timestamp) }))
+        .map((instrument) => ({
+          instrument,
+          candle: market.candle("traded", instrument.symbol, timestamp)
+            ?? (allowMarkFallback
+              ? (market.candle("mark", instrument.symbol, timestamp)
+                ?? market.candleAtOrBefore("mark", instrument.symbol, timestamp))
+              : undefined),
+        }))
         .filter((item): item is { instrument: OptionInstrument; candle: Candle } => item.candle !== undefined)
         .sort((a, b) => Math.abs(a.candle.open - targetPremium) - Math.abs(b.candle.open - targetPremium));
       const best = ranked[0];

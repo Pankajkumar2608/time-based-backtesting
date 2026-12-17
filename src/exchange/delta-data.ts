@@ -240,9 +240,10 @@ export async function downloadDeltaIndiaOptions(options: DeltaDownloadOptions): 
 
   const instruments = products
     .filter(({ parsed }) => withinStrikeBand(parsed.underlying, parsed.strike, spotRanges, options.strikeBandPct ?? 0.2))
-    .map(({ raw, parsed }) => toInstrument(raw, parsed));
+    .map(({ raw, parsed }) => toInstrument(raw, parsed))
+    .sort((a, b) => a.expiryAt - b.expiryAt || a.strike - b.strike || a.right.localeCompare(b.right));
   const maxSymbols = options.maxSymbols ?? 0;
-  const selected = maxSymbols > 0 ? instruments.slice(0, maxSymbols) : instruments;
+  const selected = maxSymbols > 0 ? selectSpreadInstruments(instruments, maxSymbols) : instruments;
   if (!selected.length) throw new Error("No option products remain after the underlying, date and strike filters");
 
   progress(`Downloading ${selected.length} option contracts at ${options.concurrency ?? 2} concurrent request(s)…`);
@@ -374,6 +375,15 @@ function parseTimestamp(value: unknown): number | undefined {
     return Number.isFinite(parsed) ? parsed : undefined;
   }
   return undefined;
+}
+
+function selectSpreadInstruments(instruments: OptionInstrument[], maxSymbols: number): OptionInstrument[] {
+  if (instruments.length <= maxSymbols) return instruments;
+  const picked: OptionInstrument[] = [];
+  for (let index = 0; index < maxSymbols; index += 1) {
+    picked.push(instruments[Math.floor((index * instruments.length) / maxSymbols)]!);
+  }
+  return picked;
 }
 
 function withinStrikeBand(
