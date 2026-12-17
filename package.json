@@ -12,8 +12,8 @@
     "backtest": "npm run build && node dist/src/cli/run-backtest.js",
     "data:download": "npm run build && node dist/src/cli/download-delta-options.js",
     "data:validate": "npm run build && node dist/src/cli/validate-dataset.js",
-    "start": "npm run build && node server.mjs",
-    "serve": "node server.mjs"
+    "start": "npm run build && node --max-old-space-size=8192 server.mjs",
+    "serve": "node --max-old-space-size=8192 server.mjs"
   },
   "devDependencies": {
     "typescript": "^5.8.3"

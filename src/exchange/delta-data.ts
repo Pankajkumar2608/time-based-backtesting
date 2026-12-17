@@ -1,4 +1,6 @@
 import type { Candle, MarketDataset, OptionInstrument } from "../domain/types";
+import { writeDatasetManifest, writePackedSeries, type DatasetManifest } from "../data/dataset-store";
+import { packCandleObjects, packedLength, packedMissingMinutes, unpackAll, type PackedCandleSeries } from "../data/packed-candles";
 import { parseDeltaOptionSymbol } from "../utils/time";
 
 const DEFAULT_BASE_URL = "https://api.india.delta.exchange";
@@ -24,6 +26,17 @@ export interface DeltaDownloadOptions {
   chainSteps?: number;
   concurrency?: number;
   onProgress?: (message: string) => void;
+  /** When set, each candle series is written to disk and dropped from RAM. */
+  outDir?: string;
+}
+
+export interface DeltaDirectoryDownload {
+  outDir: string;
+  instruments: OptionInstrument[];
+  optionCandleCount: number;
+  markCandleCount: number;
+  underlyingCandleCount: number;
+  notes: string[];
 }
 
 export const DEFAULT_CHAIN_STEPS = 6;
@@ -58,7 +71,7 @@ interface ProductRecord extends JsonObject {
   product_specs?: JsonObject;
 }
 
-const DEFAULT_CONCURRENCY = 12;
+const DEFAULT_CONCURRENCY = 24;
 const MAX_CONCURRENCY = 24;
 
 /** Public, unauthenticated Delta Exchange India market-data adapter. */
@@ -144,7 +157,11 @@ export class DeltaIndiaDataClient {
   }
 
   async getCandles(symbol: string, startAt: number, endAt: number): Promise<Candle[]> {
-    if (endAt < startAt) return [];
+    return unpackAll(await this.getPackedCandles(symbol, startAt, endAt));
+  }
+
+  async getPackedCandles(symbol: string, startAt: number, endAt: number): Promise<PackedCandleSeries> {
+    if (endAt < startAt) return packCandleObjects([]);
     const firstMinute = Math.floor(startAt / MINUTE_MS) * MINUTE_MS;
     const lastMinute = Math.floor(endAt / MINUTE_MS) * MINUTE_MS;
     const windows: Array<{ start: number; end: number }> = [];
@@ -155,7 +172,8 @@ export class DeltaIndiaDataClient {
       cursor = chunkEnd + MINUTE_MS;
     }
 
-    const chunks = await Promise.all(windows.map(async (window) => {
+    const candles = new Map<number, Candle>();
+    await Promise.all(windows.map(async (window) => {
       const params = new URLSearchParams({
         resolution: "1m",
         symbol,
@@ -166,16 +184,14 @@ export class DeltaIndiaDataClient {
       if (!Array.isArray(response.result)) {
         throw new Error(`Delta candle response for ${symbol} did not contain a result array`);
       }
-      return response.result
-        .map((raw) => normalizeDeltaCandle(raw))
-        .filter((candle) => candle.timestamp >= firstMinute && candle.timestamp <= lastMinute);
+      for (const raw of response.result) {
+        const candle = normalizeDeltaCandle(raw);
+        if (candle.timestamp >= firstMinute && candle.timestamp <= lastMinute) {
+          candles.set(candle.timestamp, candle);
+        }
+      }
     }));
-
-    const candles = new Map<number, Candle>();
-    for (const chunk of chunks) {
-      for (const candle of chunk) candles.set(candle.timestamp, candle);
-    }
-    return [...candles.values()].sort((a, b) => a.timestamp - b.timestamp);
+    return packCandleObjects([...candles.values()]);
   }
 
   private async get<T>(pathAndQuery: string): Promise<T> {
@@ -335,20 +351,191 @@ export async function downloadDeltaIndiaOptions(options: DeltaDownloadOptions): 
     underlyingCandles,
     dataQuality: {
       missingMinuteCount,
-      notes: [
-        `Product catalogue returned ${rawProducts.length} option records; ${products.length} matched requested underlyings and range.`,
-        `Selected ${selected.length} option symbols from ${instruments.length} listed contracts, covering ${selectedExpiries} of ${listedExpiries} expiries with a near-spot call/put chain (ATM ±${chainSteps} listed strikes around each expiry's observed underlying range).`,
-        maxSymbols > 0
-          ? `An optional maxSymbols=${maxSymbols} budget was applied after building the chain.`
-          : "No symbol cap was applied; every expiry in the window is included.",
-        "Far OTM/ITM strikes outside that per-expiry chain are omitted because they are not required for ATM/OTM/straddle/strangle selection.",
-        `${noDataSymbols.length} selected contracts returned no traded-price candles${noDataSymbols.length ? `: ${noDataSymbols.slice(0, 30).join(", ")}` : ""}.`,
-        "Historical index candles use the Delta index symbols configured for each underlying (BTC defaults to .DEXBTUSD).",
-        "Missing option minutes are not forward-filled in the source dataset; the engine carries the last known close for MTM only and warns.",
-        "Options with no candle at a required entry minute are rejected as a whole multi-leg package.",
-      ],
+      notes: qualityNotes({
+        rawCount: rawProducts.length,
+        matchedCount: products.length,
+        selectedCount: selected.length,
+        listedCount: instruments.length,
+        selectedExpiries,
+        listedExpiries,
+        chainSteps,
+        maxSymbols,
+        noDataSymbols,
+      }),
     },
   };
+}
+
+export async function downloadDeltaIndiaOptionsToDirectory(
+  options: DeltaDownloadOptions & { outDir: string },
+): Promise<DeltaDirectoryDownload> {
+  validateDownloadOptions(options);
+  const concurrency = Math.max(1, Math.min(MAX_CONCURRENCY, Math.floor(options.concurrency ?? DEFAULT_CONCURRENCY)));
+  const client = new DeltaIndiaDataClient(options.baseUrl, options.fetcher, concurrency);
+  const underlyings = [...new Set(options.underlyings.map((item) => item.toUpperCase()))];
+  const indexSymbols = { ...defaultIndexSymbols(), ...options.indexSymbols };
+  const progress = options.onProgress ?? (() => undefined);
+  const outDir = options.outDir;
+
+  progress(`Fetching Delta India option product catalogue for ${underlyings.join(", ")}…`);
+  const rawProducts = await client.getOptionProducts(underlyings, {
+    startAt: options.startAt,
+    onProgress: progress,
+  });
+  const products = rawProducts
+    .map((raw) => ({ raw, parsed: typeof raw.symbol === "string" ? parseDeltaOptionSymbol(raw.symbol) : null }))
+    .filter((item): item is { raw: ProductRecord; parsed: NonNullable<ReturnType<typeof parseDeltaOptionSymbol>> } => item.parsed !== null)
+    .filter(({ raw, parsed }) => {
+      const createdAt = parseTimestamp(raw.launch_time ?? raw.created_at);
+      return parsed.expiryAt >= options.startAt && (createdAt === undefined || createdAt <= options.endAt);
+    });
+
+  progress(`Found ${products.length} option products. Downloading underlying index candles…`);
+  const packedUnderlying: Record<string, PackedCandleSeries> = {};
+  const underlyingCandles: Record<string, Candle[]> = {};
+  let underlyingCandleCount = 0;
+  await Promise.all(underlyings.map(async (underlying) => {
+    const indexSymbol = indexSymbols[underlying];
+    if (!indexSymbol) throw new Error(`No Delta index symbol known for ${underlying}; pass --index-symbols ${underlying}:.DE...`);
+    const packed = await client.getPackedCandles(indexSymbol, options.startAt, options.endAt);
+    if (!packedLength(packed)) {
+      throw new Error(`Delta returned no index candles for ${underlying} (${indexSymbol})`);
+    }
+    packedUnderlying[underlying] = packed;
+    underlyingCandles[underlying] = unpackAll(packed);
+    underlyingCandleCount += packedLength(packed);
+    await writePackedSeries(outDir, "underlying", underlying, packed);
+  }));
+
+  const spotRanges = new Map<string, { low: number; high: number }>();
+  for (const [underlying, candles] of Object.entries(underlyingCandles)) {
+    spotRanges.set(underlying, candles.reduce((range, candle) => ({
+      low: Math.min(range.low, candle.low),
+      high: Math.max(range.high, candle.high),
+    }), { low: Number.POSITIVE_INFINITY, high: Number.NEGATIVE_INFINITY }));
+  }
+
+  const instruments = products
+    .filter(({ parsed }) => withinStrikeBand(parsed.underlying, parsed.strike, spotRanges, options.strikeBandPct ?? 0.2))
+    .map(({ raw, parsed }) => toInstrument(raw, parsed))
+    .sort((a, b) => a.expiryAt - b.expiryAt || a.strike - b.strike || a.right.localeCompare(b.right));
+  const maxSymbols = options.maxSymbols ?? 0;
+  const chainSteps = options.chainSteps ?? DEFAULT_CHAIN_STEPS;
+  const selected = selectSpreadInstruments(instruments, maxSymbols, underlyingCandles, chainSteps);
+  if (!selected.length) throw new Error("No option products remain after the underlying, date and strike filters");
+  const selectedExpiries = new Set(selected.map((instrument) => instrument.expiryAt)).size;
+  const listedExpiries = new Set(instruments.map((instrument) => instrument.expiryAt)).size;
+  progress(
+    `Backtest chain: ${selected.length} contracts across ${selectedExpiries} expiries (ATM ±${chainSteps} listed strikes). Saving each series to disk at ${concurrency} concurrent requests…`,
+  );
+
+  for (const underlying of underlyings) underlyingCandles[underlying] = [];
+
+  const optionSymbols: string[] = [];
+  const markSymbols: string[] = [];
+  const noDataSymbols: string[] = [];
+  const missingMinuteCount: Record<string, number> = {};
+  let optionCandleCount = 0;
+  let markCandleCount = 0;
+  for (const [symbol, packed] of Object.entries(packedUnderlying)) {
+    const missing = packedMissingMinutes(packed);
+    if (missing > 0) missingMinuteCount[symbol] = missing;
+  }
+
+  let completed = 0;
+  await Promise.all(selected.map(async (instrument) => {
+    const instrumentStart = Math.max(options.startAt, instrument.launchTime ?? options.startAt);
+    const instrumentEnd = Math.min(options.endAt, instrument.expiryAt);
+    const [traded, marks] = await Promise.all([
+      client.getPackedCandles(instrument.symbol, instrumentStart, instrumentEnd),
+      options.includeMarkPrice
+        ? client.getPackedCandles(`MARK:${instrument.symbol}`, instrumentStart, instrumentEnd)
+        : Promise.resolve(packCandleObjects([])),
+    ]);
+    if (packedLength(traded)) {
+      await writePackedSeries(outDir, "option", instrument.symbol, traded);
+      optionSymbols.push(instrument.symbol);
+      optionCandleCount += packedLength(traded);
+      const missing = packedMissingMinutes(traded);
+      if (missing > 0) missingMinuteCount[instrument.symbol] = missing;
+    } else {
+      noDataSymbols.push(instrument.symbol);
+    }
+    if (packedLength(marks)) {
+      await writePackedSeries(outDir, "mark", instrument.symbol, marks);
+      markSymbols.push(instrument.symbol);
+      markCandleCount += packedLength(marks);
+    }
+    completed += 1;
+    if (completed === 1 || completed % 25 === 0 || completed === selected.length) {
+      progress(`Downloaded ${completed}/${selected.length} option contracts (${optionCandleCount.toLocaleString()} bars written)…`);
+    }
+  }));
+
+  const notes = qualityNotes({
+    rawCount: rawProducts.length,
+    matchedCount: products.length,
+    selectedCount: selected.length,
+    listedCount: instruments.length,
+    selectedExpiries,
+    listedExpiries,
+    chainSteps,
+    maxSymbols,
+    noDataSymbols,
+  });
+  const manifest: DatasetManifest = {
+    source: "delta",
+    exchange: "delta-india",
+    resolution: "1m",
+    timezone: IST,
+    generatedAt: new Date().toISOString(),
+    range: { startAt: options.startAt, endAt: options.endAt },
+    instruments: selected,
+    optionSymbols,
+    markSymbols,
+    underlyingSymbols: underlyings,
+    optionCandleCount,
+    markCandleCount,
+    underlyingCandleCount,
+    dataQuality: { missingMinuteCount, notes },
+  };
+  optionSymbols.sort();
+  markSymbols.sort();
+  await writeDatasetManifest(outDir, manifest);
+  progress(`Download complete: ${selected.length} contracts, ${optionCandleCount.toLocaleString()} option bars.`);
+  return {
+    outDir,
+    instruments: selected,
+    optionCandleCount,
+    markCandleCount,
+    underlyingCandleCount,
+    notes,
+  };
+}
+
+function qualityNotes(input: {
+  rawCount: number;
+  matchedCount: number;
+  selectedCount: number;
+  listedCount: number;
+  selectedExpiries: number;
+  listedExpiries: number;
+  chainSteps: number;
+  maxSymbols: number;
+  noDataSymbols: string[];
+}): string[] {
+  return [
+    `Product catalogue returned ${input.rawCount} option records; ${input.matchedCount} matched requested underlyings and range.`,
+    `Selected ${input.selectedCount} option symbols from ${input.listedCount} listed contracts, covering ${input.selectedExpiries} of ${input.listedExpiries} expiries with a near-spot call/put chain (ATM ±${input.chainSteps} listed strikes around each expiry's observed underlying range).`,
+    input.maxSymbols > 0
+      ? `An optional maxSymbols=${input.maxSymbols} budget was applied after building the chain.`
+      : "No symbol cap was applied; every expiry in the window is included.",
+    "Far OTM/ITM strikes outside that per-expiry chain are omitted because they are not required for ATM/OTM/straddle/strangle selection.",
+    `${input.noDataSymbols.length} selected contracts returned no traded-price candles${input.noDataSymbols.length ? `: ${input.noDataSymbols.slice(0, 30).join(", ")}` : ""}.`,
+    "Historical index candles use the Delta index symbols configured for each underlying (BTC defaults to .DEXBTUSD).",
+    "Missing option minutes are not forward-filled in the source dataset; the engine carries the last known close for MTM only and warns.",
+    "Options with no candle at a required entry minute are rejected as a whole multi-leg package.",
+  ];
 }
 
 function toInstrument(raw: ProductRecord, parsed: NonNullable<ReturnType<typeof parseDeltaOptionSymbol>>): OptionInstrument {

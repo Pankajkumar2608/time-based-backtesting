@@ -1,6 +1,7 @@
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import type { BacktestStrategy, MarketDataset } from "../domain/types";
+import type { BacktestStrategy } from "../domain/types";
+import { loadMarketDataBook } from "../data/dataset-store";
 import { OptionsBacktester } from "../engine/options-backtester";
 
 async function main(): Promise<void> {
@@ -8,13 +9,14 @@ async function main(): Promise<void> {
   const dataPath = resolve(String(args.data ?? "data/delta-options-90d/dataset.json"));
   const strategyPath = resolve(String(args.strategy ?? "examples/strategies/time-based-btc-short-strangle.json"));
   const outPath = resolve(String(args.out ?? "results/backtest-result.json"));
-  const dataset = JSON.parse(await readFile(dataPath, "utf8")) as MarketDataset;
+  const book = loadMarketDataBook(dataPath);
+  const dataset = book.dataset;
   const strategy = JSON.parse(await readFile(strategyPath, "utf8")) as BacktestStrategy;
   if (args["use-data-range"] === true || args["use-data-range"] === "true") {
     strategy.startAt = dataset.range.startAt;
     strategy.endAt = dataset.range.endAt;
   }
-  const result = new OptionsBacktester().run(dataset, strategy);
+  const result = new OptionsBacktester().run(book, strategy);
   await mkdir(dirname(outPath), { recursive: true });
   await writeFile(outPath, JSON.stringify(result, null, 2), "utf8");
 

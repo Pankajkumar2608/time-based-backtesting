@@ -1,21 +1,46 @@
+import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import type { Candle, MarketDataset, OptionInstrument } from "../domain/types";
+import {
+  packedFileName,
+  parsePacked,
+  packedLength,
+  searchAtOrBefore,
+  searchExact,
+  unpackCandle,
+  packCandleObjects,
+  type PackedCandleSeries,
+} from "./packed-candles";
 
 export type PriceSource = "traded" | "mark" | "underlying";
+
+export interface MarketDataBookOptions {
+  lazyDir?: string;
+  packed?: Partial<Record<PriceSource, Record<string, PackedCandleSeries>>>;
+}
+
+const SOURCE_DIR: Record<PriceSource, "option" | "mark" | "underlying"> = {
+  traded: "option",
+  mark: "mark",
+  underlying: "underlying",
+};
 
 export class MarketDataBook {
   readonly dataset: MarketDataset;
   readonly instrumentsBySymbol: Map<string, OptionInstrument>;
   readonly instrumentsByUnderlying: Map<string, OptionInstrument[]>;
-  private readonly candles: Record<PriceSource, Map<string, Map<number, Candle>>>;
-  private readonly sortedUnderlyingTimestamps: Map<string, number[]>;
-  private readonly sortedTimesBySource: Record<PriceSource, Map<string, number[]>>;
+  private readonly packed: Record<PriceSource, Map<string, PackedCandleSeries>>;
+  private readonly missing: Record<PriceSource, Set<string>>;
+  private readonly lazyDir?: string;
+  private readonly sortedUnderlyingTimestamps: Map<string, Float64Array>;
 
-  constructor(dataset: MarketDataset) {
+  constructor(dataset: MarketDataset, options: MarketDataBookOptions = {}) {
     if (dataset.resolution !== "1m") throw new Error("Options backtests require 1-minute data");
     this.dataset = dataset;
+    this.lazyDir = options.lazyDir;
     this.instrumentsBySymbol = new Map();
     this.instrumentsByUnderlying = new Map();
-    this.sortedUnderlyingTimestamps = new Map();
+    this.missing = { traded: new Set(), mark: new Set(), underlying: new Set() };
 
     for (const instrument of dataset.instruments) {
       if (this.instrumentsBySymbol.has(instrument.symbol)) {
@@ -30,44 +55,47 @@ export class MarketDataBook {
       this.instrumentsByUnderlying.set(instrument.underlying, list);
     }
 
-    const traded = this.indexCandles(dataset.optionCandles, "traded");
-    const mark = this.indexCandles(dataset.markCandles ?? {}, "mark");
-    const underlying = this.indexCandles(dataset.underlyingCandles, "underlying");
-    this.candles = { traded, mark, underlying };
-    this.sortedTimesBySource = {
-      traded: new Map([...traded].map(([symbol, values]) => [symbol, [...values.keys()].sort((a, b) => a - b)])),
-      mark: new Map([...mark].map(([symbol, values]) => [symbol, [...values.keys()].sort((a, b) => a - b)])),
-      underlying: new Map([...underlying].map(([symbol, values]) => [symbol, [...values.keys()].sort((a, b) => a - b)])),
+    this.packed = {
+      traded: this.indexCandles(dataset.optionCandles, "traded", options.packed?.traded),
+      mark: this.indexCandles(dataset.markCandles ?? {}, "mark", options.packed?.mark),
+      underlying: this.indexCandles(dataset.underlyingCandles, "underlying", options.packed?.underlying),
     };
-
-    for (const [symbol, values] of dataset.underlyingCandles ? Object.entries(dataset.underlyingCandles) : []) {
-      this.sortedUnderlyingTimestamps.set(
-        symbol,
-        [...(this.candles.underlying.get(symbol)?.keys() ?? [])].sort((a, b) => a - b),
-      );
-      if (values.length === 0) continue;
-    }
+    this.sortedUnderlyingTimestamps = new Map(
+      [...this.packed.underlying].map(([symbol, series]) => [symbol, series.t]),
+    );
   }
 
   private indexCandles(
     input: Record<string, Candle[]>,
     source: PriceSource,
-  ): Map<string, Map<number, Candle>> {
-    const indexed = new Map<string, Map<number, Candle>>();
-    for (const [symbol, candles] of Object.entries(input)) {
-      const byTime = new Map<number, Candle>();
-      let previous = -Infinity;
-      for (const candle of [...candles].sort((a, b) => a.timestamp - b.timestamp)) {
-        validateCandle(candle, `${source}:${symbol}`, source);
-        if (candle.timestamp === previous) {
-          throw new Error(`Duplicate candle timestamp in ${source}:${symbol}: ${candle.timestamp}`);
-        }
-        previous = candle.timestamp;
-        byTime.set(candle.timestamp, candle);
+    packedOverride?: Record<string, PackedCandleSeries>,
+  ): Map<string, PackedCandleSeries> {
+    const indexed = new Map<string, PackedCandleSeries>();
+    if (packedOverride) {
+      for (const [symbol, series] of Object.entries(packedOverride)) {
+        this.validateSeries(series, `${source}:${symbol}`, source);
+        indexed.set(symbol, series);
       }
-      indexed.set(symbol, byTime);
+    }
+    for (const [symbol, candles] of Object.entries(input)) {
+      if (indexed.has(symbol)) continue;
+      const series = packCandleObjects(candles);
+      this.validateSeries(series, `${source}:${symbol}`, source);
+      indexed.set(symbol, series);
     }
     return indexed;
+  }
+
+  private validateSeries(series: PackedCandleSeries, label: string, source: PriceSource): void {
+    let previous = -Infinity;
+    for (let index = 0; index < series.t.length; index += 1) {
+      const candle = unpackCandle(series, index);
+      validateCandle(candle, label, source);
+      if (candle.timestamp === previous) {
+        throw new Error(`Duplicate candle timestamp in ${label}: ${candle.timestamp}`);
+      }
+      previous = candle.timestamp;
+    }
   }
 
   instrument(symbol: string): OptionInstrument | undefined {
@@ -79,26 +107,17 @@ export class MarketDataBook {
   }
 
   candle(source: PriceSource, symbol: string, timestamp: number): Candle | undefined {
-    return this.candles[source].get(symbol)?.get(timestamp);
+    const series = this.series(source, symbol);
+    if (!series) return undefined;
+    const index = searchExact(series.t, timestamp);
+    return index < 0 ? undefined : unpackCandle(series, index);
   }
 
   candleAtOrBefore(source: PriceSource, symbol: string, timestamp: number): Candle | undefined {
-    const byTime = this.candles[source].get(symbol);
-    const times = this.sortedTimesBySource[source].get(symbol);
-    if (!byTime || !times?.length) return undefined;
-    let low = 0;
-    let high = times.length - 1;
-    let answer = -1;
-    while (low <= high) {
-      const mid = (low + high) >>> 1;
-      if (times[mid]! <= timestamp) {
-        answer = mid;
-        low = mid + 1;
-      } else {
-        high = mid - 1;
-      }
-    }
-    return answer < 0 ? undefined : byTime.get(times[answer]!);
+    const series = this.series(source, symbol);
+    if (!series || series.t.length === 0) return undefined;
+    const index = searchAtOrBefore(series.t, timestamp);
+    return index < 0 ? undefined : unpackCandle(series, index);
   }
 
   timestamps(startAt: number, endAt: number, underlyings?: string[]): number[] {
@@ -113,12 +132,36 @@ export class MarketDataBook {
   }
 
   lastTimestamp(source: PriceSource, symbol: string): number | undefined {
-    const times = this.sortedTimesBySource[source].get(symbol);
-    return times?.length ? times[times.length - 1] : undefined;
+    const series = this.series(source, symbol);
+    return series && series.t.length ? series.t[series.t.length - 1] : undefined;
   }
 
   allUnderlyingSymbols(): string[] {
-    return [...this.candles.underlying.keys()];
+    return [...this.packed.underlying.keys()];
+  }
+
+  seriesLength(source: PriceSource, symbol: string): number {
+    const series = this.series(source, symbol);
+    return series ? packedLength(series) : 0;
+  }
+
+  private series(source: PriceSource, symbol: string): PackedCandleSeries | undefined {
+    const cached = this.packed[source].get(symbol);
+    if (cached) return cached;
+    if (this.missing[source].has(symbol)) return undefined;
+    if (!this.lazyDir) return undefined;
+    try {
+      const loaded = parsePacked(JSON.parse(readFileSync(
+        join(this.lazyDir, "candles", SOURCE_DIR[source], packedFileName(symbol)),
+        "utf8",
+      )));
+      this.validateSeries(loaded, `${source}:${symbol}`, source);
+      this.packed[source].set(symbol, loaded);
+      return loaded;
+    } catch {
+      this.missing[source].add(symbol);
+      return undefined;
+    }
   }
 }
 

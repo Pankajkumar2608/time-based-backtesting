@@ -212,6 +212,71 @@ test("full Delta download maps option metadata and fetches traded, mark and unde
   assert.ok(candleRequests.includes("MARK:C-BTC-100-181226"));
 });
 
+test("directory download writes packed series and lazy-loads option candles", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const fetcher = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v2/products") {
+      return jsonResponse({
+        success: true,
+        result: [{
+          id: 1,
+          symbol: "C-BTC-100-181226",
+          contract_type: "call_options",
+          contract_value: "0.001",
+          tick_size: "0.1",
+          strike_price: "100",
+          launch_time: "2026-12-01T00:00:00Z",
+          settlement_time: Date.UTC(2026, 11, 18, 12, 0, 0),
+          initial_margin: "0.5",
+          maintenance_margin: "0.25",
+          maker_commission_rate: "0.0001",
+          taker_commission_rate: "0.0001",
+          quoting_asset: { symbol: "USD" },
+          settling_asset: { symbol: "USD" },
+        }],
+        meta: { after: null },
+      });
+    }
+    if (url.pathname === "/v2/history/candles") {
+      const start = Number(url.searchParams.get("start"));
+      return jsonResponse({
+        success: true,
+        result: [{ time: start, open: 100, high: 101, low: 99, close: 100, volume: 2 }],
+      });
+    }
+    throw new Error(`Unexpected mock URL: ${url}`);
+  }) as typeof fetch;
+
+  const from = Date.UTC(2026, 11, 10, 0, 0, 0);
+  const to = from + 60_000;
+  const dir = await mkdtemp(join(tmpdir(), "tradzy-delta-"));
+  try {
+    const { downloadDeltaIndiaOptionsToDirectory } = await import("../src/exchange/delta-data");
+    const { loadMarketDataBook } = await import("../src/data/dataset-store");
+    const result = await downloadDeltaIndiaOptionsToDirectory({
+      startAt: from,
+      endAt: to,
+      underlyings: ["BTC"],
+      indexSymbols: { BTC: ".DEXBTUSD" },
+      strikeBandPct: 0,
+      includeMarkPrice: true,
+      fetcher,
+      outDir: dir,
+    });
+    assert.equal(result.instruments.length, 1);
+    assert.ok(result.optionCandleCount >= 1);
+    const book = loadMarketDataBook(dir);
+    assert.equal(book.candle("traded", "C-BTC-100-181226", from)?.close, 100);
+    assert.equal(book.candle("mark", "C-BTC-100-181226", from)?.close, 100);
+    assert.equal(book.candle("underlying", "BTC", from)?.close, 100);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("backtest chain keeps every expiry and drops far OTM strikes", () => {
   const expiryA = Date.UTC(2026, 5, 24, 12, 0, 0);
   const expiryB = Date.UTC(2026, 5, 25, 12, 0, 0);

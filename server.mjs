@@ -1,11 +1,11 @@
 import http from "node:http";
-import { readFile, writeFile, mkdir, readdir, stat } from "node:fs/promises";
+import { readFile, writeFile, mkdir, readdir, stat, rm, rename } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import backtesterPackage from "./dist/src/index.js";
 import demoPackage from "./dist/src/testing/demo-fixture.js";
 
-const { OptionsBacktester, downloadDeltaIndiaOptions } = backtesterPackage;
+const { OptionsBacktester, downloadDeltaIndiaOptionsToDirectory, loadMarketDataBook, isDatasetDirectory, readManifest, datasetBytes } = backtesterPackage;
 const { createSyntheticDemo } = demoPackage;
 const ROOT = process.cwd();
 const PUBLIC_DIR = path.join(ROOT, "public");
@@ -55,16 +55,17 @@ async function handleApi(req, res, url) {
   }
 
   if (req.method === "GET" && pathname === "/api/option-chain") {
-    const datasetName = safeJsonName(url.searchParams.get("dataset") || "");
+    const datasetName = safeDatasetName(url.searchParams.get("dataset") || "");
     const underlying = String(url.searchParams.get("underlying") || "BTC").toUpperCase();
     const expiryIndex = Math.max(0, Math.min(10, Number(url.searchParams.get("expiryIndex") || 0)));
     const requestedAsOf = Number(url.searchParams.get("asOf") || 0);
-    const dataset = JSON.parse(await readFile(path.join(DATASETS_DIR, datasetName), "utf8"));
-    validateDatasetShape(dataset);
+    const book = loadMarketDataBook(path.join(DATASETS_DIR, datasetName));
+    const dataset = book.dataset;
+    validateDatasetShape(dataset, book);
     const asOf = Number.isFinite(requestedAsOf) && requestedAsOf > 0
       ? Math.min(requestedAsOf, dataset.range.endAt)
       : dataset.range.endAt;
-    const spotCandle = latestCandleAtOrBefore(dataset.underlyingCandles?.[underlying] || [], asOf);
+    const spotCandle = book.candleAtOrBefore("underlying", underlying, asOf);
     if (!spotCandle) return sendJson(res, 404, { error: `No ${underlying} underlying candle exists at the selected historical timestamp.` });
     const matching = dataset.instruments.filter((item) => item.underlying === underlying);
     const expiries = [...new Set(matching.map((item) => item.expiryAt).filter((time) => time > spotCandle.timestamp))].sort((a, b) => a - b);
@@ -76,8 +77,8 @@ async function handleApi(req, res, url) {
       const strike = Number(instrument.strike);
       if (!Number.isFinite(strike)) continue;
       if (!byStrike.has(strike)) byStrike.set(strike, { strike, call: null, put: null });
-      const traded = latestCandleAtOrBefore(dataset.optionCandles?.[instrument.symbol] || [], spotCandle.timestamp);
-      const mark = latestCandleAtOrBefore(dataset.markCandles?.[instrument.symbol] || [], spotCandle.timestamp);
+      const traded = book.candleAtOrBefore("traded", instrument.symbol, spotCandle.timestamp);
+      const mark = book.candleAtOrBefore("mark", instrument.symbol, spotCandle.timestamp);
       byStrike.get(strike)[instrument.right] = {
         symbol: instrument.symbol,
         traded: traded?.close ?? null,
@@ -135,7 +136,7 @@ async function handleApi(req, res, url) {
     const includeMarkPrice = body.includeMarkPrice !== false;
     const endAt = Date.now();
     const startAt = endAt - days * 24 * 60 * 60 * 1_000;
-    const datasetName = `delta-${underlyings.join("-").toLowerCase()}-${days}d-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+    const datasetName = `delta-${underlyings.join("-").toLowerCase()}-${days}d-${new Date().toISOString().replace(/[:.]/g, "-")}`;
     downloadJob = { running: true, status: "running", message: "Starting full backtest-chain download from Delta Exchange India…", startedAt: new Date().toISOString(), finishedAt: null, datasetName, error: null };
     runDownload({ startAt, endAt, underlyings, includeMarkPrice, concurrency, datasetName });
     return sendJson(res, 202, { accepted: true, datasetName, message: "Download started. Every expiry in the window is included with its near-spot call/put chain." });
@@ -143,16 +144,15 @@ async function handleApi(req, res, url) {
 
   if (req.method === "POST" && pathname === "/api/backtest") {
     const body = await readJsonBody(req);
-    const datasetName = safeJsonName(body.datasetName || "");
-    const datasetRaw = await readFile(path.join(DATASETS_DIR, datasetName), "utf8");
-    const dataset = JSON.parse(datasetRaw);
-    validateDatasetShape(dataset);
+    const datasetName = safeDatasetName(body.datasetName || "");
+    const book = loadMarketDataBook(path.join(DATASETS_DIR, datasetName));
+    validateDatasetShape(book.dataset, book);
     const strategy = body.strategy;
     if (!strategy || typeof strategy !== "object" || !Array.isArray(strategy.rules)) {
       return sendJson(res, 400, { error: "A valid strategy object with rules[] is required." });
     }
     const started = Date.now();
-    const result = new OptionsBacktester().run(dataset, strategy);
+    const result = new OptionsBacktester().run(book, strategy);
     const resultId = `backtest-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
     const resultPath = path.join(RESULTS_DIR, `${resultId}.json`);
     await writeFile(resultPath, JSON.stringify(result), "utf8");
@@ -183,8 +183,11 @@ async function handleApi(req, res, url) {
 }
 
 async function runDownload(options) {
+  const tmpDir = path.join(DATASETS_DIR, `${options.datasetName}.tmp`);
+  const finalDir = path.join(DATASETS_DIR, options.datasetName);
   try {
-    const dataset = await downloadDeltaIndiaOptions({
+    await rm(tmpDir, { recursive: true, force: true });
+    const dataset = await downloadDeltaIndiaOptionsToDirectory({
       startAt: options.startAt,
       endAt: options.endAt,
       underlyings: options.underlyings,
@@ -192,18 +195,21 @@ async function runDownload(options) {
       maxSymbols: 0,
       concurrency: options.concurrency,
       indexSymbols: {},
+      outDir: tmpDir,
       onProgress: (message) => { downloadJob.message = message; },
     });
-    await writeFile(path.join(DATASETS_DIR, options.datasetName), JSON.stringify(dataset), "utf8");
+    await rm(finalDir, { recursive: true, force: true });
+    await rename(tmpDir, finalDir);
     downloadJob = {
       ...downloadJob,
       running: false,
       status: "completed",
-      message: `Download complete: ${dataset.instruments.length} contracts and ${Object.values(dataset.optionCandles).reduce((n, rows) => n + rows.length, 0).toLocaleString()} option candles.`,
+      message: `Download complete: ${dataset.instruments.length} contracts and ${dataset.optionCandleCount.toLocaleString()} option candles.`,
       finishedAt: new Date().toISOString(),
       datasetName: options.datasetName,
     };
   } catch (error) {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     downloadJob = {
       ...downloadJob,
       running: false,
@@ -216,7 +222,16 @@ async function runDownload(options) {
 }
 
 async function listDatasets() {
-  const names = (await readdir(DATASETS_DIR)).filter((name) => name.endsWith(".json")).sort().reverse();
+  const entries = await readdir(DATASETS_DIR, { withFileTypes: true });
+  const names = entries
+    .filter((entry) => {
+      if (entry.name.endsWith(".tmp")) return false;
+      if (entry.isDirectory()) return true;
+      return entry.isFile() && entry.name.endsWith(".json");
+    })
+    .map((entry) => entry.name)
+    .sort()
+    .reverse();
   const summaries = [];
   for (const name of names) {
     try { summaries.push(await datasetSummary(name)); }
@@ -226,7 +241,28 @@ async function listDatasets() {
 }
 
 async function datasetSummary(name) {
-  const file = path.join(DATASETS_DIR, safeJsonName(name));
+  const file = path.join(DATASETS_DIR, safeDatasetName(name));
+  if (isDatasetDirectory(file)) {
+    const [manifest, bytes] = await Promise.all([readManifest(file), datasetBytes(file)]);
+    return {
+      name,
+      source: manifest.source,
+      exchange: manifest.exchange,
+      resolution: manifest.resolution,
+      timezone: manifest.timezone,
+      startAt: manifest.range?.startAt,
+      endAt: manifest.range?.endAt,
+      instruments: manifest.instruments?.length || 0,
+      optionSymbols: manifest.optionSymbols?.length || 0,
+      optionCandles: manifest.optionCandleCount || 0,
+      underlyingSymbols: manifest.underlyingSymbols || [],
+      optionUnderlyings: [...new Set((manifest.instruments || []).map((instrument) => instrument.underlying))],
+      markSymbols: manifest.markSymbols?.length || 0,
+      bytes,
+      generatedAt: manifest.generatedAt || null,
+      notes: manifest.dataQuality?.notes || [],
+    };
+  }
   const [raw, fileInfo] = await Promise.all([readFile(file, "utf8"), stat(file)]);
   const dataset = JSON.parse(raw);
   const optionSymbols = Object.keys(dataset.optionCandles || {});
@@ -253,10 +289,14 @@ async function datasetSummary(name) {
   };
 }
 
-function validateDatasetShape(dataset) {
-  if (!dataset || dataset.resolution !== "1m" || !Array.isArray(dataset.instruments) || !dataset.optionCandles || !dataset.underlyingCandles || !dataset.range) {
-    throw new Error("Dataset must contain resolution=1m, instruments[], optionCandles, underlyingCandles and range.");
+function validateDatasetShape(dataset, book) {
+  if (!dataset || dataset.resolution !== "1m" || !Array.isArray(dataset.instruments) || !dataset.range) {
+    throw new Error("Dataset must contain resolution=1m, instruments[] and range.");
   }
+  const hasUnderlying = book
+    ? book.allUnderlyingSymbols().length > 0
+    : Boolean(dataset.underlyingCandles && Object.keys(dataset.underlyingCandles).length);
+  if (!hasUnderlying) throw new Error("Dataset must contain underlyingCandles.");
   if (!Number.isFinite(dataset.range.startAt) || !Number.isFinite(dataset.range.endAt)) throw new Error("Dataset range timestamps are invalid.");
 }
 
@@ -273,24 +313,18 @@ function clampNumber(value, min, max, fallback) {
   return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback;
 }
 
-function latestCandleAtOrBefore(candles, timestamp) {
-  if (!Array.isArray(candles) || !candles.length) return null;
-  let low = 0;
-  let high = candles.length - 1;
-  let found = -1;
-  while (low <= high) {
-    const middle = (low + high) >> 1;
-    if (candles[middle].timestamp <= timestamp) { found = middle; low = middle + 1; }
-    else high = middle - 1;
-  }
-  return found >= 0 ? candles[found] : null;
-}
-
 function safeJsonName(value) {
   const base = path.basename(String(value || "dataset.json")).replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "dataset";
   const clean = base.toLowerCase().endsWith(".json") ? base : `${base}.json`;
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,150}\.json$/.test(clean)) throw new Error("Dataset filename contains unsupported characters.");
   return clean;
+}
+
+function safeDatasetName(value) {
+  const base = path.basename(String(value || "dataset")).replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "dataset";
+  if (base.toLowerCase().endsWith(".json")) return safeJsonName(base);
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,150}$/.test(base)) throw new Error("Dataset name contains unsupported characters.");
+  return base;
 }
 
 function readBody(req) {

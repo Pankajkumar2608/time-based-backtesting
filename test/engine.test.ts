@@ -777,6 +777,29 @@ test("absolute option-premium stop and target values trigger without percentage 
   assert.equal(result.trades[0]?.exitPrice, 120);
 });
 
+test("a short option can use a stop-loss above 100 percent of entry premium", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const bars = [
+    candle(t0, 100),
+    candle(t0 + 60_000, 100, 260, 100, 250),
+  ];
+  const dataset = baseDataset({ [call.symbol]: bars }, [call], 2);
+  const strategy = baseStrategy(t0, t0 + 2 * 60_000);
+  strategy.rules = [{
+    id: "wide-short-stop",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "short-call", legs: [{
+      id: "call", side: "sell", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+      risk: { stopLossPct: 1.5 },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.trades.length, 1);
+  assert.equal(result.trades[0]?.exitReason, "stop_loss");
+  assert.equal(result.trades[0]?.exitPrice, 250);
+});
+
 test("absolute option-premium stop-loss closes a long option at its configured premium", () => {
   const call = instrument("C-BTC-100-181226", "call", 100);
   const bars = [

@@ -83,9 +83,10 @@ interface SimulationState {
 }
 
 export class OptionsBacktester {
-  run(dataset: MarketDataset, strategy: BacktestStrategy): BacktestResult {
+  run(dataset: MarketDataset | MarketDataBook, strategy: BacktestStrategy): BacktestResult {
     validateStrategy(strategy);
-    const market = new MarketDataBook(dataset);
+    const market = dataset instanceof MarketDataBook ? dataset : new MarketDataBook(dataset);
+    const meta = market.dataset;
     const state: SimulationState = {
       positions: [],
       fills: [],
@@ -167,7 +168,7 @@ export class OptionsBacktester {
     return {
       strategyId: strategy.id,
       strategyName: strategy.name,
-      source: dataset.source,
+      source: meta.source,
       startedAt: strategy.startAt,
       endedAt: Math.min(strategy.endAt, timeline[timeline.length - 1]! + MINUTE_MS),
       startingCapital: strategy.startingCapital,
@@ -186,8 +187,8 @@ export class OptionsBacktester {
       equityCurve: state.equityCurve,
       warnings: state.warnings,
       openPositions: state.positions.map((position) => ({ ...position, instrument: { ...position.instrument }, risk: { ...position.risk } })),
-      dataQuality: dataset.dataQuality,
-      assumptions: this.assumptions(dataset, strategy),
+      dataQuality: meta.dataQuality,
+      assumptions: this.assumptions(meta, strategy),
     };
   }
 
@@ -682,7 +683,7 @@ export class OptionsBacktester {
       let stopReason: ExitReason = "stop_loss";
       let target: number | undefined;
       if (position.side === "buy") {
-        if (risk.stopLossPct !== undefined) stop = position.entryPrice * (1 - risk.stopLossPct);
+        if (risk.stopLossPct !== undefined) stop = Math.max(0, position.entryPrice * (1 - risk.stopLossPct));
         if (risk.stopLossPremium !== undefined) stop = risk.stopLossPremium;
         if (risk.takeProfitPct !== undefined) target = position.entryPrice * (1 + risk.takeProfitPct);
         if (risk.takeProfitPremium !== undefined) target = risk.takeProfitPremium;
@@ -700,7 +701,7 @@ export class OptionsBacktester {
       } else {
         if (risk.stopLossPct !== undefined) stop = position.entryPrice * (1 + risk.stopLossPct);
         if (risk.stopLossPremium !== undefined) stop = risk.stopLossPremium;
-        if (risk.takeProfitPct !== undefined) target = position.entryPrice * (1 - risk.takeProfitPct);
+        if (risk.takeProfitPct !== undefined) target = Math.max(0, position.entryPrice * (1 - risk.takeProfitPct));
         if (risk.takeProfitPremium !== undefined) target = risk.takeProfitPremium;
         if (risk.trailingStopPct !== undefined) {
           const activated = risk.trailingActivationPct === undefined
@@ -1326,8 +1327,13 @@ function validateLegRisk(risk: PremiumRiskControl | undefined, legId: string): v
       throw new RangeError(`Leg ${legId} risk.${field} must be finite and non-negative`);
     }
   }
-  if ((risk.stopLossPct ?? 0) >= 1 || (risk.takeProfitPct ?? 0) >= 10 || (risk.trailingStopPct ?? 0) >= 1) {
-    throw new RangeError(`Leg ${legId} risk percentages are outside supported bounds`);
+  // UI percents are stored as ratios (150 → 1.5). Short option stops commonly exceed 100%.
+  const MAX_RISK_RATIO = 100;
+  for (const field of ["stopLossPct", "takeProfitPct", "trailingStopPct", "trailingActivationPct"] as const) {
+    const value = risk[field];
+    if (value !== undefined && value > MAX_RISK_RATIO) {
+      throw new RangeError(`Leg ${legId} risk.${field} is outside supported bounds`);
+    }
   }
 }
 

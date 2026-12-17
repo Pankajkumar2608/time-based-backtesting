@@ -56,6 +56,10 @@
     return new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 2 }).format(value);
   }
 
+  function humanizeReason(value) {
+    return String(value || "—").replaceAll("_", " ");
+  }
+
   function formatDate(timestamp, timezone = "Asia/Kolkata", withTime = false) {
     if (!Number.isFinite(Number(timestamp))) return "—";
     return new Intl.DateTimeFormat("en-GB", {
@@ -266,7 +270,9 @@
   function updateRunSummary() {
     const structure = $("structure").selectedOptions[0]?.textContent || "Custom legs";
     const hold = $("holdToExpiry").checked ? "Hold to expiry" : `${$("entryTime").value} → ${$("exitTime").value}`;
-    const risk = `${state.legs.length} legs · ${$("maxLoss").value ? "overall SL" : "no overall SL"} · ${$("maxProfit").value ? "overall target" : "no target"}`;
+    const lots = state.legs.reduce((sum, leg) => sum + (Number(leg.contracts) || 0), 0);
+    const combined = Number($("maxLoss").value) > 0 || Number($("maxProfit").value) > 0 ? "optional USD cap on" : "lot + per-leg stops";
+    const risk = `${lots} lots · ${combined}`;
     $("runSummary").innerHTML = `
       <div><span>Structure</span><strong>${escapeHtml(structure)}</strong></div>
       <div><span>Time window</span><strong>${escapeHtml(hold)} IST</strong></div>
@@ -750,11 +756,31 @@
     if (kind === "trades") {
       const rows = result.trades || [];
       if (!rows.length) return target.innerHTML = '<div class="ledger-empty">No closed trades in this period. Check the entry time, expiry/strike coverage and open positions.</div>';
-      target.innerHTML = `<table class="data-table"><thead><tr><th>Entry time</th><th>Exit time</th><th>Contract</th><th>Side</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Net P&L</th><th>Exit reason</th></tr></thead><tbody>${rows.map((trade) => `<tr><td class="mono">${formatDate(trade.entryAt, state.lastStrategy?.timezone || "Asia/Kolkata", true)}</td><td class="mono">${formatDate(trade.exitAt, state.lastStrategy?.timezone || "Asia/Kolkata", true)}</td><td class="mono">${escapeHtml(trade.symbol)}</td><td>${escapeHtml(trade.side)}</td><td class="mono">${trade.contracts}</td><td class="mono">${formatNumber(trade.entryPrice, 4)}</td><td class="mono">${formatNumber(trade.exitPrice, 4)}</td><td class="mono ${trade.netPnl >= 0 ? "pnl-positive" : "pnl-negative"}">${trade.netPnl >= 0 ? "+" : ""}${formatNumber(trade.netPnl, 4)}</td><td><span class="reason-pill">${escapeHtml(trade.exitReason)}</span></td></tr>`).join("")}</tbody></table>`;
+      target.innerHTML = `<table class="data-table trade-table"><thead><tr><th>Entry</th><th>Exit</th><th>Contract</th><th>Side</th><th>Qty</th><th>Entry px</th><th>Exit px</th><th>Net P&amp;L</th><th>Reason</th></tr></thead><tbody>${rows.map((trade) => `<tr>
+        <td class="mono">${formatDate(trade.entryAt, state.lastStrategy?.timezone || "Asia/Kolkata", true)}</td>
+        <td class="mono">${formatDate(trade.exitAt, state.lastStrategy?.timezone || "Asia/Kolkata", true)}</td>
+        <td class="mono contract-cell">${escapeHtml(trade.symbol)}</td>
+        <td><span class="side-pill ${trade.side === "sell" ? "sell" : "buy"}">${escapeHtml(String(trade.side || "").toUpperCase())}</span></td>
+        <td class="mono">${trade.contracts}</td>
+        <td class="mono">${formatNumber(trade.entryPrice, 4)}</td>
+        <td class="mono">${formatNumber(trade.exitPrice, 4)}</td>
+        <td class="mono trade-pnl ${trade.netPnl >= 0 ? "pnl-positive" : "pnl-negative"}">${trade.netPnl >= 0 ? "+" : ""}${formatNumber(trade.netPnl, 4)}</td>
+        <td><span class="reason-pill">${escapeHtml(humanizeReason(trade.exitReason))}</span></td>
+      </tr>`).join("")}</tbody></table>`;
     } else if (kind === "fills") {
       const rows = result.fills || [];
       if (!rows.length) return target.innerHTML = '<div class="ledger-empty">No fills generated.</div>';
-      target.innerHTML = `<table class="data-table"><thead><tr><th>Timestamp</th><th>Contract</th><th>Action</th><th>Side</th><th>Qty</th><th>Fill price</th><th>Spot ref</th><th>Fee</th><th>Reason</th></tr></thead><tbody>${rows.map((fill) => `<tr><td class="mono">${formatDate(fill.timestamp, state.lastStrategy?.timezone || "Asia/Kolkata", true)}</td><td class="mono">${escapeHtml(fill.symbol)}</td><td>${escapeHtml(fill.action)}</td><td>${escapeHtml(fill.side)}</td><td class="mono">${fill.contracts}</td><td class="mono">${formatNumber(fill.price, 4)}</td><td class="mono">${formatNumber(fill.spotPrice, 2)}</td><td class="mono">${formatNumber(fill.fee, 4)}</td><td><span class="reason-pill">${escapeHtml(fill.reason || "entry")}</span></td></tr>`).join("")}</tbody></table>`;
+      target.innerHTML = `<table class="data-table trade-table"><thead><tr><th>Timestamp</th><th>Contract</th><th>Action</th><th>Side</th><th>Qty</th><th>Fill price</th><th>Spot ref</th><th>Fee</th><th>Reason</th></tr></thead><tbody>${rows.map((fill) => `<tr>
+        <td class="mono">${formatDate(fill.timestamp, state.lastStrategy?.timezone || "Asia/Kolkata", true)}</td>
+        <td class="mono contract-cell">${escapeHtml(fill.symbol)}</td>
+        <td>${escapeHtml(fill.action)}</td>
+        <td><span class="side-pill ${fill.side === "sell" ? "sell" : "buy"}">${escapeHtml(String(fill.side || "").toUpperCase())}</span></td>
+        <td class="mono">${fill.contracts}</td>
+        <td class="mono">${formatNumber(fill.price, 4)}</td>
+        <td class="mono">${formatNumber(fill.spotPrice, 2)}</td>
+        <td class="mono">${formatNumber(fill.fee, 4)}</td>
+        <td><span class="reason-pill">${escapeHtml(humanizeReason(fill.reason || "entry"))}</span></td>
+      </tr>`).join("")}</tbody></table>`;
     } else {
       const rows = result.warnings || [];
       if (!rows.length) return target.innerHTML = '<div class="ledger-empty">No engine warnings were emitted for this run.</div>';

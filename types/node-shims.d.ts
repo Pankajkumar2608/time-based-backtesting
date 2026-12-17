@@ -1,9 +1,21 @@
+declare module "node:fs" {
+  export function readFileSync(path: string, encoding: "utf8"): string;
+  export function statSync(path: string): { isDirectory(): boolean; isFile(): boolean; size: number };
+}
 declare module "node:fs/promises" {
   export function readFile(path: string, encoding: "utf8"): Promise<string>;
   export function writeFile(path: string, data: string | Uint8Array, encoding?: string): Promise<void>;
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>;
   export function access(path: string): Promise<void>;
   export function readdir(path: string): Promise<string[]>;
+  export function readdir(path: string, options: { withFileTypes: true }): Promise<Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>>;
+  export function stat(path: string): Promise<{ isDirectory(): boolean; isFile(): boolean; size: number }>;
+  export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
+  export function rename(from: string, to: string): Promise<void>;
+  export function mkdtemp(prefix: string): Promise<string>;
+}
+declare module "node:os" {
+  export function tmpdir(): string;
 }
 declare module "node:path" {
   export function join(...parts: string[]): string;

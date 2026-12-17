@@ -1,6 +1,6 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { downloadDeltaIndiaOptions } from "../exchange/delta-data";
+import { downloadDeltaIndiaOptionsToDirectory } from "../exchange/delta-data";
 import { zonedDateTimeToEpoch } from "../utils/time";
 
 async function main(): Promise<void> {
@@ -12,7 +12,7 @@ async function main(): Promise<void> {
   const underlyings = String(args.underlyings ?? "BTC,ETH").split(",").map((value) => value.trim().toUpperCase()).filter(Boolean);
   const indexSymbols = parsePairs(String(args.indexSymbols ?? "BTC:.DEXBTUSD,ETH:.DEETHUSD,SOL:.DESOLUSD"));
   const includeMarkPrice = !Boolean(args.noMark);
-  const out = resolve(String(args.out ?? "data/delta-options-90d/dataset.json"));
+  const out = resolve(String(args.out ?? "data/datasets/delta-options-90d"));
 
   if (!(days > 0) || !Number.isFinite(days)) throw new Error("--days must be a positive number");
   console.log(`Downloading Delta India 1m options dataset: ${new Date(startAt).toISOString()} → ${new Date(endAt).toISOString()}`);
@@ -23,7 +23,9 @@ async function main(): Promise<void> {
   console.log(`Mark-price candles: ${includeMarkPrice ? "enabled" : "disabled (--no-mark)"}`);
   console.log("This is a public-data download; no API key is required.");
 
-  const dataset = await downloadDeltaIndiaOptions({
+  await mkdir(dirname(out), { recursive: true });
+  await rm(out, { recursive: true, force: true });
+  const dataset = await downloadDeltaIndiaOptionsToDirectory({
     startAt,
     endAt,
     underlyings,
@@ -33,19 +35,16 @@ async function main(): Promise<void> {
     chainSteps,
     maxSymbols,
     concurrency: numberArg(args, "concurrency", 12),
+    outDir: out,
     onProgress: (message) => console.log(`[delta-data] ${message}`),
   });
-  await mkdir(dirname(out), { recursive: true });
-  await writeFile(out, JSON.stringify(dataset), "utf8");
-  const candles = Object.values(dataset.optionCandles).reduce((sum, items) => sum + items.length, 0);
-  const underlyingCandles = Object.values(dataset.underlyingCandles).reduce((sum, items) => sum + items.length, 0);
   console.log("\nDownload complete");
   console.log(`Dataset: ${out}`);
   console.log(`Option symbols: ${dataset.instruments.length}`);
-  console.log(`Option candles: ${candles.toLocaleString()}`);
-  console.log(`Underlying index candles: ${underlyingCandles.toLocaleString()}`);
-  console.log(`Mark candles: ${Object.values(dataset.markCandles ?? {}).reduce((sum, items) => sum + items.length, 0).toLocaleString()}`);
-  for (const note of dataset.dataQuality?.notes ?? []) console.log(`NOTE: ${note}`);
+  console.log(`Option candles: ${dataset.optionCandleCount.toLocaleString()}`);
+  console.log(`Underlying index candles: ${dataset.underlyingCandleCount.toLocaleString()}`);
+  console.log(`Mark candles: ${dataset.markCandleCount.toLocaleString()}`);
+  for (const note of dataset.notes) console.log(`NOTE: ${note}`);
   console.log("\nNext: npm run data:validate -- --file " + out);
 }
 
