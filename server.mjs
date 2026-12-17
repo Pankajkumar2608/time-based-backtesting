@@ -131,7 +131,7 @@ async function handleApi(req, res, url) {
     const body = await readJsonBody(req);
     const days = clampNumber(body.days, 1, 180, 30);
     const underlyings = normalizeUnderlyings(body.underlyings);
-    const concurrency = clampNumber(body.concurrency, 1, 5, 3);
+    const concurrency = 12;
     const includeMarkPrice = body.includeMarkPrice !== false;
     const endAt = Date.now();
     const startAt = endAt - days * 24 * 60 * 60 * 1_000;

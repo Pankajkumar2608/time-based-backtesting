@@ -32,7 +32,7 @@ async function main(): Promise<void> {
     strikeBandPct: numberArg(args, "strikeBand", 0.20),
     chainSteps,
     maxSymbols,
-    concurrency: numberArg(args, "concurrency", 2),
+    concurrency: numberArg(args, "concurrency", 12),
     onProgress: (message) => console.log(`[delta-data] ${message}`),
   });
   await mkdir(dirname(out), { recursive: true });

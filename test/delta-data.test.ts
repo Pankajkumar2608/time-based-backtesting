@@ -29,13 +29,40 @@ test("Delta candle adapter chunks a 2,001-minute request into 2,000 + 1 candles"
   const client = new DeltaIndiaDataClient("https://unit.test", fetcher);
   const candles = await client.getCandles("C-BTC-100-020126", startAt, endAt);
 
-  assert.equal(calls.length, 2);
+  const ordered = [...calls].sort((a, b) => a.start - b.start);
+  assert.equal(ordered.length, 2);
   assert.equal(candles.length, 2_001);
-  assert.equal(calls[0]!.end - calls[0]!.start, 1_999 * 60);
-  assert.equal(calls[1]!.start, calls[0]!.end + 60);
+  assert.equal(ordered[0]!.end - ordered[0]!.start, 1_999 * 60);
+  assert.equal(ordered[1]!.start, ordered[0]!.end + 60);
   assert.equal(candles[0]?.timestamp, startAt);
   assert.equal(candles[candles.length - 1]?.timestamp, endAt);
   assert.ok(candles.every((item, index) => index === 0 || item.timestamp > candles[index - 1]!.timestamp));
+});
+
+test("Delta candle adapter fetches history chunks concurrently", async () => {
+  const startAt = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const endAt = startAt + 3_999 * 60_000;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fetcher = (async (input: RequestInfo | URL) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    inFlight -= 1;
+    const url = new URL(String(input));
+    const start = Number(url.searchParams.get("start"));
+    const end = Number(url.searchParams.get("end"));
+    const result = [];
+    for (let time = start; time <= end; time += 60) {
+      result.push({ time, open: 100, high: 101, low: 99, close: 100, volume: 1 });
+    }
+    return jsonResponse({ success: true, result });
+  }) as typeof fetch;
+
+  const client = new DeltaIndiaDataClient("https://unit.test", fetcher, 8);
+  const candles = await client.getCandles("C-BTC-100-020126", startAt, endAt);
+  assert.equal(candles.length, 4_000);
+  assert.ok(maxInFlight >= 2);
 });
 
 test("Delta product adapter follows cursor pagination and filters to requested option underlyings", async () => {

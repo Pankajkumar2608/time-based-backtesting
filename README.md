@@ -52,7 +52,7 @@ Defaults:
 - Resolution: 1 minute
 - Every expiry in the window, with a near-spot call/put chain (ATM ± 6 listed strikes around that expiry's observed underlying range). Far OTM/ITM strikes are omitted because they are not required for ATM/OTM backtests.
 - Mark-price candles: enabled by default (use `--no-mark` to skip them; mark data is required for accurate mark-trigger stops and margin checks)
-- Concurrency: 2 requests at a time (change with `--concurrency 1` or another small value)
+- Concurrency: 12 API requests at a time (override with `--concurrency`)
 - Output: `data/delta-options-90d/dataset.json`
 - Optional: `--chain-steps 8` for a wider per-expiry chain, `--max-symbols 120` only for a smoke-test budget, `--strike-band 0` to skip the coarse catalogue prefilter
 

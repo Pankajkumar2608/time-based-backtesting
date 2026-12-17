@@ -58,14 +58,21 @@ interface ProductRecord extends JsonObject {
   product_specs?: JsonObject;
 }
 
+const DEFAULT_CONCURRENCY = 12;
+const MAX_CONCURRENCY = 24;
+
 /** Public, unauthenticated Delta Exchange India market-data adapter. */
 export class DeltaIndiaDataClient {
   private readonly baseUrl: string;
   private readonly fetcher: typeof fetch;
+  private readonly maxConcurrent: number;
+  private inFlight = 0;
+  private readonly waitQueue: Array<() => void> = [];
 
-  constructor(baseUrl = DEFAULT_BASE_URL, fetcher: typeof fetch = fetch) {
+  constructor(baseUrl = DEFAULT_BASE_URL, fetcher: typeof fetch = fetch, maxConcurrent = DEFAULT_CONCURRENCY) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
     this.fetcher = fetcher;
+    this.maxConcurrent = Math.max(1, Math.min(MAX_CONCURRENCY, Math.floor(maxConcurrent)));
   }
 
   async getOptionProducts(
@@ -140,27 +147,33 @@ export class DeltaIndiaDataClient {
     if (endAt < startAt) return [];
     const firstMinute = Math.floor(startAt / MINUTE_MS) * MINUTE_MS;
     const lastMinute = Math.floor(endAt / MINUTE_MS) * MINUTE_MS;
-    const candles = new Map<number, Candle>();
-    let cursor = firstMinute;
-
-    while (cursor <= lastMinute) {
+    const windows: Array<{ start: number; end: number }> = [];
+    for (let cursor = firstMinute; cursor <= lastMinute; ) {
       // API response is capped at 2,000 points; using 1,999 intervals avoids inclusive-boundary overlap.
       const chunkEnd = Math.min(lastMinute, cursor + (MAX_CANDLES_PER_REQUEST - 1) * MINUTE_MS);
+      windows.push({ start: cursor, end: chunkEnd });
+      cursor = chunkEnd + MINUTE_MS;
+    }
+
+    const chunks = await Promise.all(windows.map(async (window) => {
       const params = new URLSearchParams({
         resolution: "1m",
         symbol,
-        start: String(Math.floor(cursor / 1_000)),
-        end: String(Math.floor(chunkEnd / 1_000)),
+        start: String(Math.floor(window.start / 1_000)),
+        end: String(Math.floor(window.end / 1_000)),
       });
       const response = await this.get<DeltaEnvelope<JsonObject[]>>(`/v2/history/candles?${params.toString()}`);
       if (!Array.isArray(response.result)) {
         throw new Error(`Delta candle response for ${symbol} did not contain a result array`);
       }
-      for (const raw of response.result) {
-        const candle = normalizeDeltaCandle(raw);
-        if (candle.timestamp >= firstMinute && candle.timestamp <= lastMinute) candles.set(candle.timestamp, candle);
-      }
-      cursor = chunkEnd + MINUTE_MS;
+      return response.result
+        .map((raw) => normalizeDeltaCandle(raw))
+        .filter((candle) => candle.timestamp >= firstMinute && candle.timestamp <= lastMinute);
+    }));
+
+    const candles = new Map<number, Candle>();
+    for (const chunk of chunks) {
+      for (const candle of chunk) candles.set(candle.timestamp, candle);
     }
     return [...candles.values()].sort((a, b) => a.timestamp - b.timestamp);
   }
@@ -169,12 +182,29 @@ export class DeltaIndiaDataClient {
     const url = `${this.baseUrl}${pathAndQuery}`;
     let lastError: Error | undefined;
     for (let attempt = 0; attempt < 6; attempt += 1) {
-      let response: Response;
+      let outcome: { ok: true; json: T } | { ok: false; status: number; retryAfterMs?: number; error: Error };
       try {
-        response = await this.fetcher(url, {
-          method: "GET",
-          headers: { Accept: "application/json", "User-Agent": "tradzy-options-backtester/0.1" },
-          signal: AbortSignal.timeout(30_000),
+        outcome = await this.withSlot(async () => {
+          const response = await this.fetcher(url, {
+            method: "GET",
+            headers: { Accept: "application/json", "User-Agent": "tradzy-options-backtester/0.1" },
+            signal: AbortSignal.timeout(30_000),
+          });
+          if (response.ok) {
+            const json = await response.json() as T & { success?: boolean; error?: unknown };
+            if (json && typeof json === "object" && "success" in json && json.success === false) {
+              throw new Error(`Delta API returned success=false for ${pathAndQuery}: ${JSON.stringify(json.error)}`);
+            }
+            return { ok: true as const, json: json as T };
+          }
+          const body = await response.text().catch(() => "");
+          const retryAfter = Number(response.headers.get("retry-after"));
+          return {
+            ok: false as const,
+            status: response.status,
+            retryAfterMs: Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1_000 : undefined,
+            error: new Error(`Delta API ${response.status} ${response.statusText} for ${pathAndQuery}: ${body.slice(0, 500)}`),
+          };
         });
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
@@ -183,31 +213,34 @@ export class DeltaIndiaDataClient {
         continue;
       }
 
-      if (response.ok) {
-        const json = await response.json() as T & { success?: boolean; error?: unknown };
-        if (json && typeof json === "object" && "success" in json && json.success === false) {
-          throw new Error(`Delta API returned success=false for ${pathAndQuery}: ${JSON.stringify(json.error)}`);
-        }
-        return json;
-      }
-
-      const body = await response.text().catch(() => "");
-      lastError = new Error(`Delta API ${response.status} ${response.statusText} for ${pathAndQuery}: ${body.slice(0, 500)}`);
-      if (response.status !== 429 && response.status < 500) break;
+      if (outcome.ok) return outcome.json;
+      lastError = outcome.error;
+      if (outcome.status !== 429 && outcome.status < 500) break;
       if (attempt < 5) {
-        const retryAfter = Number(response.headers.get("retry-after"));
-        await delay(Number.isFinite(retryAfter) && retryAfter > 0
-          ? retryAfter * 1_000
-          : Math.min(20_000, 750 * 2 ** attempt));
+        await delay(outcome.retryAfterMs ?? Math.min(20_000, 750 * 2 ** attempt));
       }
     }
     throw lastError ?? new Error(`Delta API request failed: ${pathAndQuery}`);
+  }
+
+  private async withSlot<T>(work: () => Promise<T>): Promise<T> {
+    while (this.inFlight >= this.maxConcurrent) {
+      await new Promise<void>((resolve) => this.waitQueue.push(resolve));
+    }
+    this.inFlight += 1;
+    try {
+      return await work();
+    } finally {
+      this.inFlight -= 1;
+      this.waitQueue.shift()?.();
+    }
   }
 }
 
 export async function downloadDeltaIndiaOptions(options: DeltaDownloadOptions): Promise<MarketDataset> {
   validateDownloadOptions(options);
-  const client = new DeltaIndiaDataClient(options.baseUrl, options.fetcher);
+  const concurrency = Math.max(1, Math.min(MAX_CONCURRENCY, Math.floor(options.concurrency ?? DEFAULT_CONCURRENCY)));
+  const client = new DeltaIndiaDataClient(options.baseUrl, options.fetcher, concurrency);
   const underlyings = [...new Set(options.underlyings.map((item) => item.toUpperCase()))];
   const indexSymbols = { ...defaultIndexSymbols(), ...options.indexSymbols };
   const progress = options.onProgress ?? (() => undefined);
@@ -227,14 +260,15 @@ export async function downloadDeltaIndiaOptions(options: DeltaDownloadOptions): 
 
   progress(`Found ${products.length} option products. Downloading underlying index candles…`);
   const underlyingCandles: Record<string, Candle[]> = {};
-  for (const underlying of underlyings) {
+  await Promise.all(underlyings.map(async (underlying) => {
     const indexSymbol = indexSymbols[underlying];
     if (!indexSymbol) throw new Error(`No Delta index symbol known for ${underlying}; pass --index-symbols ${underlying}:.DE...`);
-    underlyingCandles[underlying] = await client.getCandles(indexSymbol, options.startAt, options.endAt);
-    if (underlyingCandles[underlying]!.length === 0) {
+    const candles = await client.getCandles(indexSymbol, options.startAt, options.endAt);
+    if (candles.length === 0) {
       throw new Error(`Delta returned no index candles for ${underlying} (${indexSymbol})`);
     }
-  }
+    underlyingCandles[underlying] = candles;
+  }));
 
   const spotRanges = new Map<string, { low: number; high: number }>();
   for (const [underlying, candles] of Object.entries(underlyingCandles)) {
@@ -255,26 +289,27 @@ export async function downloadDeltaIndiaOptions(options: DeltaDownloadOptions): 
   const selectedExpiries = new Set(selected.map((instrument) => instrument.expiryAt)).size;
   const listedExpiries = new Set(instruments.map((instrument) => instrument.expiryAt)).size;
   progress(
-    `Backtest chain: ${selected.length} contracts across ${selectedExpiries} expiries (ATM ±${chainSteps} listed strikes around each expiry's spot range). Downloading at ${options.concurrency ?? 2} concurrent request(s)…`,
+    `Backtest chain: ${selected.length} contracts across ${selectedExpiries} expiries (ATM ±${chainSteps} listed strikes around each expiry's spot range). Downloading at ${concurrency} concurrent requests…`,
   );
   const optionCandles: Record<string, Candle[]> = {};
   const markCandles: Record<string, Candle[]> = {};
   let completed = 0;
-  const concurrency = Math.max(1, Math.min(5, Math.floor(options.concurrency ?? 2)));
-  await mapLimit(selected, concurrency, async (instrument) => {
+  await Promise.all(selected.map(async (instrument) => {
     const instrumentStart = Math.max(options.startAt, instrument.launchTime ?? options.startAt);
     const instrumentEnd = Math.min(options.endAt, instrument.expiryAt);
-    const traded = await client.getCandles(instrument.symbol, instrumentStart, instrumentEnd);
+    const [traded, marks] = await Promise.all([
+      client.getCandles(instrument.symbol, instrumentStart, instrumentEnd),
+      options.includeMarkPrice
+        ? client.getCandles(`MARK:${instrument.symbol}`, instrumentStart, instrumentEnd)
+        : Promise.resolve([] as Candle[]),
+    ]);
     if (traded.length) optionCandles[instrument.symbol] = traded;
-    if (options.includeMarkPrice) {
-      const marks = await client.getCandles(`MARK:${instrument.symbol}`, instrumentStart, instrumentEnd);
-      if (marks.length) markCandles[instrument.symbol] = marks;
-    }
+    if (marks.length) markCandles[instrument.symbol] = marks;
     completed += 1;
-    if (completed === 1 || completed % 10 === 0 || completed === selected.length) {
+    if (completed === 1 || completed % 25 === 0 || completed === selected.length) {
       progress(`Downloaded ${completed}/${selected.length} option contracts…`);
     }
-  });
+  }));
 
   const noDataSymbols = selected.filter((instrument) => !optionCandles[instrument.symbol]?.length).map((instrument) => instrument.symbol);
   const missingMinuteCount: Record<string, number> = {};
@@ -565,19 +600,6 @@ function defaultIndexSymbols(): Record<string, string> {
   return { BTC: ".DEXBTUSD", ETH: ".DEETHUSD", SOL: ".DESOLUSD" };
 }
 
-async function mapLimit<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
-  let next = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (true) {
-      const index = next;
-      next += 1;
-      if (index >= items.length) return;
-      await worker(items[index]!);
-    }
-  });
-  await Promise.all(workers);
-}
-
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -595,5 +617,8 @@ function validateDownloadOptions(options: DeltaDownloadOptions): void {
   }
   if (options.chainSteps !== undefined && (!Number.isInteger(options.chainSteps) || options.chainSteps < 1 || options.chainSteps > 20)) {
     throw new RangeError("chainSteps must be an integer between 1 and 20");
+  }
+  if (options.concurrency !== undefined && (!Number.isInteger(options.concurrency) || options.concurrency < 1 || options.concurrency > MAX_CONCURRENCY)) {
+    throw new RangeError(`concurrency must be an integer between 1 and ${MAX_CONCURRENCY}`);
   }
 }
