@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: tradzy-options-lab
+    runtime: node
+    plan: 1c-2g
+    buildCommand: npm install && npm run build
+    startCommand: node server.mjs
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: DATA_DIR
+        value: /var/data
+      - key: APP_TOKEN
+        generateValue: true
+      - key: RESULTS_DIR
+        value: /var/data/results
+    disk:
+      name: options-lab-data
+      mountPath: /var/data
+      sizeGB: 10

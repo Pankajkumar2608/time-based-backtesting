@@ -1,0 +1,422 @@
+import type { Candle, MarketDataset, OptionInstrument } from "../domain/types";
+import { parseDeltaOptionSymbol } from "../utils/time";
+
+const DEFAULT_BASE_URL = "https://api.india.delta.exchange";
+const IST = "Asia/Kolkata";
+const MINUTE_MS = 60_000;
+const MAX_CANDLES_PER_REQUEST = 2_000;
+
+type JsonObject = Record<string, unknown>;
+
+export interface DeltaDownloadOptions {
+  startAt: number;
+  endAt: number;
+  underlyings: string[];
+  indexSymbols: Record<string, string>;
+  baseUrl?: string;
+  /** Injectable transport for deterministic adapter tests; omit in normal use. */
+  fetcher?: typeof fetch;
+  includeMarkPrice?: boolean;
+  strikeBandPct?: number;
+  maxSymbols?: number;
+  concurrency?: number;
+  onProgress?: (message: string) => void;
+}
+
+interface DeltaEnvelope<T> {
+  success?: boolean;
+  result?: T;
+  meta?: { after?: string | null };
+  error?: unknown;
+}
+
+interface ProductRecord extends JsonObject {
+  id?: number;
+  symbol?: string;
+  contract_type?: string;
+  contract_value?: string | number;
+  tick_size?: string | number;
+  state?: string;
+  created_at?: string;
+  launch_time?: string;
+  settlement_time?: string | number | null;
+  settlement_price?: string | number | null;
+  initial_margin?: string | number | null;
+  maintenance_margin?: string | number | null;
+  initial_margin_scaling_factor?: string | number | null;
+  maintenance_margin_scaling_factor?: string | number | null;
+  maker_commission_rate?: string | number | null;
+  taker_commission_rate?: string | number | null;
+  quoting_asset?: { symbol?: string };
+  settling_asset?: { symbol?: string };
+  product_specs?: JsonObject;
+}
+
+/** Public, unauthenticated Delta Exchange India market-data adapter. */
+export class DeltaIndiaDataClient {
+  private readonly baseUrl: string;
+  private readonly fetcher: typeof fetch;
+
+  constructor(baseUrl = DEFAULT_BASE_URL, fetcher: typeof fetch = fetch) {
+    this.baseUrl = baseUrl.replace(/\/$/, "");
+    this.fetcher = fetcher;
+  }
+
+  async getOptionProducts(
+    underlyings: string[],
+    options?: { startAt?: number; onProgress?: (message: string) => void },
+  ): Promise<ProductRecord[]> {
+    const targetUnderlyings = [...new Set(underlyings.map((item) => item.toUpperCase()))];
+    const products: ProductRecord[] = [];
+    let after: string | undefined;
+    const seenCursors = new Set<string>();
+    let page = 0;
+    let stalePages = 0;
+    const launchCutoff = options?.startAt !== undefined ? options.startAt - 90 * 86_400_000 : undefined;
+
+    for (;;) {
+      const params = new URLSearchParams({
+        contract_types: "call_options,put_options",
+        states: "upcoming,live,expired,settled",
+        page_size: "1000",
+      });
+      if (targetUnderlyings.length > 0) {
+        params.set("underlying_asset_symbols", targetUnderlyings.join(","));
+      }
+      if (after) params.set("after", after);
+      const response = await this.get<DeltaEnvelope<ProductRecord[]>>(`/v2/products?${params.toString()}`);
+      if (!Array.isArray(response.result)) {
+        throw new Error("Delta /v2/products returned no result array");
+      }
+      if (response.result.length === 0) break;
+
+      page += 1;
+      let pageMaxSettlement = Number.NEGATIVE_INFINITY;
+      let pageMaxLaunch = Number.NEGATIVE_INFINITY;
+
+      for (const product of response.result) {
+        const parsed = typeof product.symbol === "string" ? parseDeltaOptionSymbol(product.symbol) : null;
+        if (parsed && targetUnderlyings.includes(parsed.underlying)) products.push(product);
+
+        const settlementAt = parseTimestamp(product.settlement_time) ?? parsed?.expiryAt;
+        if (settlementAt !== undefined && settlementAt > pageMaxSettlement) pageMaxSettlement = settlementAt;
+        const launchAt = parseTimestamp(product.launch_time ?? product.created_at);
+        if (launchAt !== undefined && launchAt > pageMaxLaunch) pageMaxLaunch = launchAt;
+      }
+
+      options?.onProgress?.(
+        `Fetching Delta India option product catalogue for ${targetUnderlyings.join(", ")} (page ${page}, ${products.length} matched)…`,
+      );
+
+      if (
+        options?.startAt !== undefined &&
+        launchCutoff !== undefined &&
+        Number.isFinite(pageMaxSettlement) &&
+        Number.isFinite(pageMaxLaunch) &&
+        pageMaxSettlement < options.startAt &&
+        pageMaxLaunch < launchCutoff
+      ) {
+        stalePages += 1;
+        if (stalePages >= 3) break;
+      } else {
+        stalePages = 0;
+      }
+
+      const next = response.meta?.after;
+      if (!next || seenCursors.has(next)) break;
+      seenCursors.add(next);
+      after = next;
+    }
+    return products;
+  }
+
+  async getCandles(symbol: string, startAt: number, endAt: number): Promise<Candle[]> {
+    if (endAt < startAt) return [];
+    const firstMinute = Math.floor(startAt / MINUTE_MS) * MINUTE_MS;
+    const lastMinute = Math.floor(endAt / MINUTE_MS) * MINUTE_MS;
+    const candles = new Map<number, Candle>();
+    let cursor = firstMinute;
+
+    while (cursor <= lastMinute) {
+      // API response is capped at 2,000 points; using 1,999 intervals avoids inclusive-boundary overlap.
+      const chunkEnd = Math.min(lastMinute, cursor + (MAX_CANDLES_PER_REQUEST - 1) * MINUTE_MS);
+      const params = new URLSearchParams({
+        resolution: "1m",
+        symbol,
+        start: String(Math.floor(cursor / 1_000)),
+        end: String(Math.floor(chunkEnd / 1_000)),
+      });
+      const response = await this.get<DeltaEnvelope<JsonObject[]>>(`/v2/history/candles?${params.toString()}`);
+      if (!Array.isArray(response.result)) {
+        throw new Error(`Delta candle response for ${symbol} did not contain a result array`);
+      }
+      for (const raw of response.result) {
+        const candle = normalizeDeltaCandle(raw);
+        if (candle.timestamp >= firstMinute && candle.timestamp <= lastMinute) candles.set(candle.timestamp, candle);
+      }
+      cursor = chunkEnd + MINUTE_MS;
+    }
+    return [...candles.values()].sort((a, b) => a.timestamp - b.timestamp);
+  }
+
+  private async get<T>(pathAndQuery: string): Promise<T> {
+    const url = `${this.baseUrl}${pathAndQuery}`;
+    let lastError: Error | undefined;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      let response: Response;
+      try {
+        response = await this.fetcher(url, {
+          method: "GET",
+          headers: { Accept: "application/json", "User-Agent": "tradzy-options-backtester/0.1" },
+          signal: AbortSignal.timeout(30_000),
+        });
+      } catch (error) {
+        lastError = error instanceof Error ? error : new Error(String(error));
+        if (attempt === 5) break;
+        await delay(Math.min(15_000, 500 * 2 ** attempt));
+        continue;
+      }
+
+      if (response.ok) {
+        const json = await response.json() as T & { success?: boolean; error?: unknown };
+        if (json && typeof json === "object" && "success" in json && json.success === false) {
+          throw new Error(`Delta API returned success=false for ${pathAndQuery}: ${JSON.stringify(json.error)}`);
+        }
+        return json;
+      }
+
+      const body = await response.text().catch(() => "");
+      lastError = new Error(`Delta API ${response.status} ${response.statusText} for ${pathAndQuery}: ${body.slice(0, 500)}`);
+      if (response.status !== 429 && response.status < 500) break;
+      if (attempt < 5) {
+        const retryAfter = Number(response.headers.get("retry-after"));
+        await delay(Number.isFinite(retryAfter) && retryAfter > 0
+          ? retryAfter * 1_000
+          : Math.min(20_000, 750 * 2 ** attempt));
+      }
+    }
+    throw lastError ?? new Error(`Delta API request failed: ${pathAndQuery}`);
+  }
+}
+
+export async function downloadDeltaIndiaOptions(options: DeltaDownloadOptions): Promise<MarketDataset> {
+  validateDownloadOptions(options);
+  const client = new DeltaIndiaDataClient(options.baseUrl, options.fetcher);
+  const underlyings = [...new Set(options.underlyings.map((item) => item.toUpperCase()))];
+  const indexSymbols = { ...defaultIndexSymbols(), ...options.indexSymbols };
+  const progress = options.onProgress ?? (() => undefined);
+
+  progress(`Fetching Delta India option product catalogue for ${underlyings.join(", ")}…`);
+  const rawProducts = await client.getOptionProducts(underlyings, {
+    startAt: options.startAt,
+    onProgress: progress,
+  });
+  const products = rawProducts
+    .map((raw) => ({ raw, parsed: typeof raw.symbol === "string" ? parseDeltaOptionSymbol(raw.symbol) : null }))
+    .filter((item): item is { raw: ProductRecord; parsed: NonNullable<ReturnType<typeof parseDeltaOptionSymbol>> } => item.parsed !== null)
+    .filter(({ raw, parsed }) => {
+      const createdAt = parseTimestamp(raw.launch_time ?? raw.created_at);
+      return parsed.expiryAt >= options.startAt && (createdAt === undefined || createdAt <= options.endAt);
+    });
+
+  progress(`Found ${products.length} option products. Downloading underlying index candles…`);
+  const underlyingCandles: Record<string, Candle[]> = {};
+  for (const underlying of underlyings) {
+    const indexSymbol = indexSymbols[underlying];
+    if (!indexSymbol) throw new Error(`No Delta index symbol known for ${underlying}; pass --index-symbols ${underlying}:.DE...`);
+    underlyingCandles[underlying] = await client.getCandles(indexSymbol, options.startAt, options.endAt);
+    if (underlyingCandles[underlying]!.length === 0) {
+      throw new Error(`Delta returned no index candles for ${underlying} (${indexSymbol})`);
+    }
+  }
+
+  const spotRanges = new Map<string, { low: number; high: number }>();
+  for (const [underlying, candles] of Object.entries(underlyingCandles)) {
+    spotRanges.set(underlying, candles.reduce((range, candle) => ({
+      low: Math.min(range.low, candle.low),
+      high: Math.max(range.high, candle.high),
+    }), { low: Number.POSITIVE_INFINITY, high: Number.NEGATIVE_INFINITY }));
+  }
+
+  const instruments = products
+    .filter(({ parsed }) => withinStrikeBand(parsed.underlying, parsed.strike, spotRanges, options.strikeBandPct ?? 0.2))
+    .map(({ raw, parsed }) => toInstrument(raw, parsed));
+  const maxSymbols = options.maxSymbols ?? 0;
+  const selected = maxSymbols > 0 ? instruments.slice(0, maxSymbols) : instruments;
+  if (!selected.length) throw new Error("No option products remain after the underlying, date and strike filters");
+
+  progress(`Downloading ${selected.length} option contracts at ${options.concurrency ?? 2} concurrent request(s)…`);
+  const optionCandles: Record<string, Candle[]> = {};
+  const markCandles: Record<string, Candle[]> = {};
+  let completed = 0;
+  const concurrency = Math.max(1, Math.min(5, Math.floor(options.concurrency ?? 2)));
+  await mapLimit(selected, concurrency, async (instrument) => {
+    const instrumentStart = Math.max(options.startAt, instrument.launchTime ?? options.startAt);
+    const instrumentEnd = Math.min(options.endAt, instrument.expiryAt);
+    const traded = await client.getCandles(instrument.symbol, instrumentStart, instrumentEnd);
+    if (traded.length) optionCandles[instrument.symbol] = traded;
+    if (options.includeMarkPrice) {
+      const marks = await client.getCandles(`MARK:${instrument.symbol}`, instrumentStart, instrumentEnd);
+      if (marks.length) markCandles[instrument.symbol] = marks;
+    }
+    completed += 1;
+    if (completed === 1 || completed % 10 === 0 || completed === selected.length) {
+      progress(`Downloaded ${completed}/${selected.length} option contracts…`);
+    }
+  });
+
+  const noDataSymbols = selected.filter((instrument) => !optionCandles[instrument.symbol]?.length).map((instrument) => instrument.symbol);
+  const missingMinuteCount: Record<string, number> = {};
+  for (const [symbol, candles] of Object.entries({ ...underlyingCandles, ...optionCandles })) {
+    let missing = 0;
+    for (let index = 1; index < candles.length; index += 1) {
+      const gap = Math.round((candles[index]!.timestamp - candles[index - 1]!.timestamp) / MINUTE_MS) - 1;
+      if (gap > 0) missing += gap;
+    }
+    if (missing > 0) missingMinuteCount[symbol] = missing;
+  }
+
+  return {
+    source: "delta",
+    exchange: "delta-india",
+    resolution: "1m",
+    timezone: IST,
+    generatedAt: new Date().toISOString(),
+    range: { startAt: options.startAt, endAt: options.endAt },
+    instruments: selected,
+    optionCandles,
+    ...(options.includeMarkPrice ? { markCandles } : {}),
+    underlyingCandles,
+    dataQuality: {
+      missingMinuteCount,
+      notes: [
+        `Product catalogue returned ${rawProducts.length} option records; ${products.length} matched requested underlyings and range.`,
+        `Selected ${selected.length} option symbols from ${instruments.length} after strike filter${maxSymbols > 0 ? ` (maxSymbols=${maxSymbols})` : " (no symbol cap)"}.`,
+        `${noDataSymbols.length} selected contracts returned no traded-price candles${noDataSymbols.length ? `: ${noDataSymbols.slice(0, 30).join(", ")}` : ""}.`,
+        "Historical index candles use the Delta index symbols configured for each underlying (BTC defaults to .DEXBTUSD).",
+        "Missing option minutes are not forward-filled in the source dataset; the engine carries the last known close for MTM only and warns.",
+        "Options with no candle at a required entry minute are rejected as a whole multi-leg package.",
+      ],
+    },
+  };
+}
+
+function toInstrument(raw: ProductRecord, parsed: NonNullable<ReturnType<typeof parseDeltaOptionSymbol>>): OptionInstrument {
+  const multiplier = numeric(raw.contract_value);
+  const tickSize = numeric(raw.tick_size);
+  if (multiplier === undefined || multiplier <= 0) {
+    throw new Error(`Delta product ${raw.symbol} has no valid contract_value; refusing to guess its option multiplier.`);
+  }
+  if (tickSize === undefined || tickSize <= 0) {
+    throw new Error(`Delta product ${raw.symbol} has no valid tick_size; refusing to guess.`);
+  }
+  const productExpiry = parseTimestamp(raw.settlement_time);
+  const expiryAt = productExpiry ?? parsed.expiryAt;
+  return {
+    id: typeof raw.id === "number" ? raw.id : undefined,
+    symbol: String(raw.symbol),
+    underlying: parsed.underlying,
+    right: parsed.right,
+    strike: numeric(raw.strike_price) ?? parsed.strike,
+    expiryAt,
+    contractMultiplier: multiplier,
+    tickSize,
+    quoteCurrency: raw.quoting_asset?.symbol ?? "USD",
+    settlementCurrency: raw.settling_asset?.symbol,
+    settlementPrice: numeric(raw.settlement_price),
+    settlementTime: expiryAt,
+    launchTime: parseTimestamp(raw.launch_time ?? raw.created_at),
+    initialMarginRate: percentToRate(raw.initial_margin),
+    maintenanceMarginRate: percentToRate(raw.maintenance_margin),
+    makerFeeRate: numeric(raw.maker_commission_rate) ?? 0.0001,
+    takerFeeRate: numeric(raw.taker_commission_rate) ?? 0.0001,
+    raw: { ...raw },
+  };
+}
+
+function normalizeDeltaCandle(raw: JsonObject): Candle {
+  const rawTime = numeric(raw.time ?? raw.timestamp ?? raw.t);
+  if (rawTime === undefined) throw new Error(`Delta candle is missing a numeric time field: ${JSON.stringify(raw)}`);
+  const timestamp = rawTime > 1_000_000_000_000 ? rawTime : rawTime * 1_000;
+  const open = numeric(raw.open ?? raw.o);
+  const high = numeric(raw.high ?? raw.h);
+  const low = numeric(raw.low ?? raw.l);
+  const close = numeric(raw.close ?? raw.c);
+  const volume = numeric(raw.volume ?? raw.v);
+  if ([open, high, low, close].some((value) => value === undefined)) {
+    throw new Error(`Delta candle contains missing OHLC values: ${JSON.stringify(raw)}`);
+  }
+  return { timestamp, open: open!, high: high!, low: low!, close: close!, ...(volume === undefined ? {} : { volume }) };
+}
+
+function percentToRate(value: unknown): number | undefined {
+  const parsed = numeric(value);
+  if (parsed === undefined) return undefined;
+  // Delta's product endpoint reports margin values in percentage points (e.g. 0.5 = 0.5%).
+  return parsed >= 0.1 ? parsed / 100 : parsed;
+}
+
+function numeric(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function parseTimestamp(value: unknown): number | undefined {
+  if (typeof value === "number") return value > 1_000_000_000_000_000 ? value / 1_000 : value > 1_000_000_000_000 ? value : value * 1_000;
+  if (typeof value === "string" && value.length) {
+    const numericValue = numeric(value);
+    if (numericValue !== undefined) return parseTimestamp(numericValue);
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function withinStrikeBand(
+  underlying: string,
+  strike: number,
+  ranges: Map<string, { low: number; high: number }>,
+  bandPct: number,
+): boolean {
+  if (bandPct === 0) return true;
+  const range = ranges.get(underlying);
+  return !range || (strike >= range.low * (1 - bandPct) && strike <= range.high * (1 + bandPct));
+}
+
+function defaultIndexSymbols(): Record<string, string> {
+  return { BTC: ".DEXBTUSD", ETH: ".DEETHUSD", SOL: ".DESOLUSD" };
+}
+
+async function mapLimit<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      await worker(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function validateDownloadOptions(options: DeltaDownloadOptions): void {
+  if (!Number.isFinite(options.startAt) || !Number.isFinite(options.endAt) || options.startAt >= options.endAt) {
+    throw new RangeError("Delta download range must have finite startAt < endAt");
+  }
+  if (!options.underlyings.length) throw new Error("At least one underlying must be specified");
+  if (options.strikeBandPct !== undefined && (!Number.isFinite(options.strikeBandPct) || options.strikeBandPct < 0 || options.strikeBandPct > 2)) {
+    throw new RangeError("strikeBandPct must be between 0 and 2; use 0 to download all strikes");
+  }
+  if (options.maxSymbols !== undefined && (!Number.isInteger(options.maxSymbols) || options.maxSymbols < 0)) {
+    throw new RangeError("maxSymbols must be a non-negative integer; 0 means no cap");
+  }
+}

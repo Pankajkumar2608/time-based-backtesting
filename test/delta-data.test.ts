@@ -1,0 +1,186 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DeltaIndiaDataClient } from "../src/exchange/delta-data";
+
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+test("Delta candle adapter chunks a 2,001-minute request into 2,000 + 1 candles", async () => {
+  const startAt = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const endAt = startAt + 2_000 * 60_000;
+  const calls: Array<{ start: number; end: number; symbol: string }> = [];
+  const fetcher = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    const start = Number(url.searchParams.get("start"));
+    const end = Number(url.searchParams.get("end"));
+    const symbol = url.searchParams.get("symbol") ?? "";
+    calls.push({ start, end, symbol });
+    const result = [];
+    for (let time = start; time <= end; time += 60) {
+      result.push({ time, open: 100, high: 101, low: 99, close: 100, volume: 10 });
+    }
+    return jsonResponse({ success: true, result });
+  }) as typeof fetch;
+
+  const client = new DeltaIndiaDataClient("https://unit.test", fetcher);
+  const candles = await client.getCandles("C-BTC-100-020126", startAt, endAt);
+
+  assert.equal(calls.length, 2);
+  assert.equal(candles.length, 2_001);
+  assert.equal(calls[0]!.end - calls[0]!.start, 1_999 * 60);
+  assert.equal(calls[1]!.start, calls[0]!.end + 60);
+  assert.equal(candles[0]?.timestamp, startAt);
+  assert.equal(candles[candles.length - 1]?.timestamp, endAt);
+  assert.ok(candles.every((item, index) => index === 0 || item.timestamp > candles[index - 1]!.timestamp));
+});
+
+test("Delta product adapter follows cursor pagination and filters to requested option underlyings", async () => {
+  const urls: string[] = [];
+  const fetcher = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    urls.push(url.toString());
+    if (url.searchParams.get("after") === "next-page") {
+      return jsonResponse({
+        success: true,
+        result: [{ id: 3, symbol: "P-BTC-100-181226", contract_type: "put_options" }],
+        meta: { after: null },
+      });
+    }
+    return jsonResponse({
+      success: true,
+      result: [
+        { id: 1, symbol: "C-BTC-100-181226", contract_type: "call_options" },
+        { id: 2, symbol: "C-ETH-90-181226", contract_type: "call_options" },
+      ],
+      meta: { after: "next-page" },
+    });
+  }) as typeof fetch;
+
+  const client = new DeltaIndiaDataClient("https://unit.test", fetcher);
+  const products = await client.getOptionProducts(["BTC"]);
+
+  assert.equal(urls.length, 2);
+  assert.equal(products.length, 2);
+  assert.deepEqual(products.map((product) => product.symbol), ["C-BTC-100-181226", "P-BTC-100-181226"]);
+  assert.equal(new URL(urls[0]!).searchParams.get("contract_types"), "call_options,put_options");
+  assert.equal(new URL(urls[0]!).searchParams.get("page_size"), "1000");
+  assert.equal(new URL(urls[0]!).searchParams.get("underlying_asset_symbols"), "BTC");
+  assert.equal(new URL(urls[1]!).searchParams.get("after"), "next-page");
+});
+
+test("Delta product adapter stops early after 3 consecutive stale pages before startAt", async () => {
+  const startAt = Date.UTC(2026, 8, 18, 0, 0, 0);
+  const progressMessages: string[] = [];
+  let requestedPages = 0;
+
+  const fetcher = (async (input: RequestInfo | URL) => {
+    requestedPages += 1;
+    const url = new URL(String(input));
+    const after = url.searchParams.get("after") ?? "0";
+    const pageIndex = Number(after);
+    if (pageIndex === 0) {
+      return jsonResponse({
+        success: true,
+        result: [{
+          id: 1,
+          symbol: "C-BTC-100000-250926",
+          contract_type: "call_options",
+          launch_time: "2026-09-10T00:00:00Z",
+          settlement_time: "2026-09-25T12:00:00Z",
+        }],
+        meta: { after: "1" },
+      });
+    }
+    return jsonResponse({
+      success: true,
+      result: [{
+        id: pageIndex + 1,
+        symbol: `C-BTC-100000-0${pageIndex}0526`,
+        contract_type: "call_options",
+        launch_time: "2026-05-01T00:00:00Z",
+        settlement_time: "2026-05-15T12:00:00Z",
+      }],
+      meta: { after: String(pageIndex + 1) },
+    });
+  }) as typeof fetch;
+
+  const client = new DeltaIndiaDataClient("https://unit.test", fetcher);
+  const products = await client.getOptionProducts(["BTC"], {
+    startAt,
+    onProgress: (message) => progressMessages.push(message),
+  });
+
+  assert.equal(requestedPages, 4);
+  assert.equal(products.length, 4);
+  assert.equal(progressMessages.length, 4);
+  assert.ok(/page 1/.test(progressMessages[0]!));
+});
+
+test("full Delta download maps option metadata and fetches traded, mark and underlying candles", async () => {
+  const expirySeconds = Math.floor(Date.UTC(2026, 11, 18, 12, 0, 0) / 1_000);
+  const candleRequests: string[] = [];
+  const fetcher = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v2/products") {
+      return jsonResponse({
+        success: true,
+        result: [{
+          id: 123,
+          symbol: "C-BTC-100-181226",
+          contract_type: "call_options",
+          contract_value: "0.001",
+          tick_size: "0.1",
+          state: "live",
+          launch_time: "2026-12-01T00:00:00Z",
+          settlement_time: expirySeconds,
+          initial_margin: "0.5",
+          maintenance_margin: "0.25",
+          maker_commission_rate: "0.0001",
+          taker_commission_rate: "0.0001",
+          quoting_asset: { symbol: "USD" },
+          settling_asset: { symbol: "USD" }
+        }],
+        meta: { after: null }
+      });
+    }
+    if (url.pathname === "/v2/history/candles") {
+      const symbol = url.searchParams.get("symbol") ?? "";
+      candleRequests.push(symbol);
+      const time = Number(url.searchParams.get("start"));
+      return jsonResponse({
+        success: true,
+        result: [{ time, open: 100, high: 101, low: 99, close: 100, volume: 2 }]
+      });
+    }
+    throw new Error(`Unexpected mock URL: ${url}`);
+  }) as typeof fetch;
+
+  const from = Date.UTC(2026, 11, 10, 0, 0, 0);
+  const to = Date.UTC(2026, 11, 10, 0, 0, 0) + 60_000;
+  const { downloadDeltaIndiaOptions } = await import("../src/exchange/delta-data");
+  const dataset = await downloadDeltaIndiaOptions({
+    startAt: from,
+    endAt: to,
+    underlyings: ["BTC"],
+    indexSymbols: { BTC: ".DEXBTUSD" },
+    strikeBandPct: 0,
+    includeMarkPrice: true,
+    fetcher,
+  });
+
+  assert.equal(dataset.instruments.length, 1);
+  assert.equal(dataset.instruments[0]?.contractMultiplier, 0.001);
+  assert.equal(dataset.instruments[0]?.tickSize, 0.1);
+  assert.equal(dataset.instruments[0]?.initialMarginRate, 0.005);
+  assert.equal(dataset.instruments[0]?.maintenanceMarginRate, 0.0025);
+  assert.ok(dataset.optionCandles["C-BTC-100-181226"]?.length);
+  assert.ok(dataset.markCandles?.["C-BTC-100-181226"]?.length);
+  assert.ok(dataset.underlyingCandles.BTC?.length);
+  assert.ok(candleRequests.includes(".DEXBTUSD"));
+  assert.ok(candleRequests.includes("C-BTC-100-181226"));
+  assert.ok(candleRequests.includes("MARK:C-BTC-100-181226"));
+});

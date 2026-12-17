@@ -1,0 +1,122 @@
+{
+  "id": "btc-daily-otm-short-strangle",
+  "name": "BTC daily 1-OTM short strangle (time based)",
+  "timezone": "Asia/Kolkata",
+  "startAt": 1789583400000,
+  "endAt": 1797445740000,
+  "startingCapital": 10000,
+  "currency": "USD",
+  "feeModel": {
+    "notionalFeeRate": 0.0001,
+    "premiumCapRate": 0.035,
+    "gstRate": 0.18
+  },
+  "execution": {
+    "slippageBps": 3,
+    "stopAndTargetConflict": "stop_first",
+    "missingOptionCandle": "reject_entry_and_warn",
+    "defaultLiquidity": "taker"
+  },
+  "margin": {
+    "enabled": true,
+    "quoteToAccountFx": 1,
+    "maxMarginUtilization": 0.7,
+    "shortInitialMarginRate": 0.005,
+    "shortMaintenanceMarginRate": 0.0025,
+    "liquidationPenaltyRate": 0.002
+  },
+  "maxOpenGroups": 1,
+  "maxEntriesPerDay": 1,
+  "risk": {
+    "maxLoss": 500,
+    "maxProfit": 1000
+  },
+  "rules": [
+    {
+      "id": "daily-0930-open-strangle",
+      "priority": 100,
+      "trigger": {
+        "type": "time",
+        "at": "09:30",
+        "timezone": "Asia/Kolkata",
+        "frequency": "daily"
+      },
+      "condition": {
+        "type": "compare",
+        "left": { "type": "portfolio", "field": "openPositionCount" },
+        "operator": "eq",
+        "right": 0
+      },
+      "actions": [
+        {
+          "type": "open_position",
+          "groupId": "daily-btc-strangle",
+          "groupRisk": {
+            "maxLoss": 350,
+            "maxProfit": 250,
+            "trailing": {
+              "activationProfit": 100,
+              "giveback": 75
+            }
+          },
+          "legs": [
+            {
+              "id": "short-1otm-call",
+              "side": "sell",
+              "contracts": 1,
+              "selector": {
+                "underlying": "BTC",
+                "right": "call",
+                "expiry": { "kind": "nearest" },
+                "strike": { "kind": "otm", "steps": 1 }
+              },
+              "risk": {
+                "stopLossPct": 0.3,
+                "takeProfitPct": 0.5,
+                "trailingStopPct": 0.25,
+                "trailingActivationPct": 0.15,
+                "triggerSource": "mark"
+              }
+            },
+            {
+              "id": "short-1otm-put",
+              "side": "sell",
+              "contracts": 1,
+              "selector": {
+                "underlying": "BTC",
+                "right": "put",
+                "expiry": { "kind": "nearest" },
+                "strike": { "kind": "otm", "steps": 1 }
+              },
+              "risk": {
+                "stopLossPct": 0.3,
+                "takeProfitPct": 0.5,
+                "trailingStopPct": 0.25,
+                "trailingActivationPct": 0.15,
+                "triggerSource": "mark"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "daily-1515-flat",
+      "priority": 200,
+      "trigger": {
+        "type": "time",
+        "at": "15:15",
+        "timezone": "Asia/Kolkata",
+        "frequency": "daily"
+      },
+      "actions": [
+        {
+          "type": "close_position",
+          "groupId": "daily-btc-strangle",
+          "reason": "scheduled_exit",
+          "liquidity": "taker"
+        }
+      ]
+    }
+  ]
+}

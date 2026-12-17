@@ -1,0 +1,754 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { OptionsBacktester, type BacktestStrategy, type Candle, type MarketDataset, type OptionInstrument } from "../src/index";
+import { zonedDateTimeToEpoch } from "../src/utils/time";
+
+const TZ = "Asia/Kolkata";
+const t0 = zonedDateTimeToEpoch("2026-12-15", "09:00", TZ);
+const expiry = zonedDateTimeToEpoch("2026-12-18", "17:30", TZ);
+
+function candle(timestamp: number, open: number, high = open, low = open, close = open): Candle {
+  return { timestamp, open, high, low, close, volume: 100 };
+}
+
+function instrument(symbol: string, right: "call" | "put", strike: number, expiryAt = expiry, settlementPrice?: number): OptionInstrument {
+  return {
+    symbol,
+    underlying: "BTC",
+    right,
+    strike,
+    expiryAt,
+    contractMultiplier: 1,
+    tickSize: 0.1,
+    quoteCurrency: "USD",
+    settlementPrice,
+  };
+}
+
+function baseDataset(options: Record<string, Candle[]>, instruments: OptionInstrument[], minutes = 10): MarketDataset {
+  const underlying: Candle[] = [];
+  for (let i = 0; i < minutes; i += 1) underlying.push(candle(t0 + i * 60_000, 100, 101, 99, 100));
+  return {
+    source: "synthetic",
+    exchange: "fixture",
+    resolution: "1m",
+    timezone: TZ,
+    range: { startAt: t0, endAt: t0 + (minutes - 1) * 60_000 },
+    instruments,
+    optionCandles: options,
+    underlyingCandles: { BTC: underlying },
+  };
+}
+
+function baseStrategy(startAt = t0, endAt = t0 + 9 * 60_000): BacktestStrategy {
+  return {
+    id: "test-strategy",
+    name: "Test strategy",
+    timezone: TZ,
+    startAt,
+    endAt,
+    startingCapital: 1_000,
+    currency: "USD",
+    execution: { slippageBps: 0, stopAndTargetConflict: "stop_first" },
+    rules: [],
+  };
+}
+
+test("a scheduled multi-leg short straddle opens at 09:00 and closes at 09:05 without indicators", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const put = instrument("P-BTC-100-181226", "put", 100);
+  const callBars: Candle[] = [];
+  const putBars: Candle[] = [];
+  for (let i = 0; i < 10; i += 1) {
+    const at = t0 + i * 60_000;
+    const callPrice = i < 5 ? 100 - i * 2 : 80;
+    const putPrice = i < 5 ? 90 - i * 2 : 70;
+    callBars.push(candle(at, callPrice, callPrice + 1, callPrice - 1, callPrice));
+    putBars.push(candle(at, putPrice, putPrice + 1, putPrice - 1, putPrice));
+  }
+  const dataset = baseDataset({ [call.symbol]: callBars, [put.symbol]: putBars }, [call, put]);
+  const strategy = baseStrategy(t0, t0 + 9 * 60_000);
+  strategy.rules = [
+    {
+      id: "open-straddle",
+      trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "daily" },
+      actions: [{
+        type: "open_position",
+        groupId: "straddle",
+        legs: [
+          { id: "short-call", side: "sell", contracts: 1, selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } } },
+          { id: "short-put", side: "sell", contracts: 1, selector: { underlying: "BTC", right: "put", expiry: { kind: "nearest" }, strike: { kind: "atm" } } },
+        ],
+      }],
+    },
+    {
+      id: "close-straddle",
+      trigger: { type: "time", at: "09:05", timezone: TZ, frequency: "daily" },
+      actions: [{ type: "close_position", groupId: "straddle", reason: "scheduled_exit" }],
+    },
+  ];
+
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills.filter((fill) => fill.action === "open").length, 2);
+  assert.equal(result.fills.filter((fill) => fill.action === "close").length, 2);
+  assert.equal(result.totalTrades, 2);
+  assert.equal(result.realizedGrossPnl, 40);
+  assert.ok(Math.abs(result.totalFees - 0.0472) < 1e-9);
+  assert.ok(Math.abs(result.netPnl - 39.9528) < 1e-9);
+  assert.equal(result.warnings.length, 0);
+});
+
+test("ATM selection chooses the closest listed strike, not the first strike in the chain", () => {
+  const lower = instrument("C-BTC-100-181226", "call", 100);
+  const upper = instrument("C-BTC-105-181226", "call", 105);
+  const dataset = baseDataset({
+    [lower.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 10)),
+    [upper.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 12)),
+  }, [lower, upper]);
+  dataset.underlyingCandles.BTC = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 103));
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "atm", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills[0]?.symbol, upper.symbol);
+});
+
+test("a missing leg candle rejects the entire multi-leg package atomically", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const put = instrument("P-BTC-100-181226", "put", 100);
+  const dataset = baseDataset({
+    [call.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 10)),
+  }, [call, put]);
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "pair", legs: [
+      { id: "call", side: "buy", contracts: 1, selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } } },
+      { id: "put", side: "buy", contracts: 1, selector: { underlying: "BTC", right: "put", expiry: { kind: "nearest" }, strike: { kind: "atm" } } },
+    ] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills.length, 0);
+  assert.ok(result.warnings.some((warning) => warning.code === "NO_MATCHING_OPTION" || warning.code === "MISSING_OPTION_CANDLE"));
+});
+
+test("stop wins when a one-minute OHLC bar contains both stop and target", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const options: Candle[] = [candle(t0, 100, 120, 80, 105)];
+  const dataset = baseDataset({ [call.symbol]: options }, [call], 1);
+  const strategy = baseStrategy(t0, t0 + 1);
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "long-call", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+      risk: { stopLossPct: 0.1, takeProfitPct: 0.1 },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.totalTrades, 1);
+  assert.equal(result.trades[0]?.exitPrice, 90);
+  assert.equal(result.trades[0]?.exitReason, "stop_loss");
+  assert.equal(result.trades[0]?.ambiguousIntrabar, true);
+  assert.ok(result.warnings.some((warning) => warning.code === "AMBIGUOUS_INTRABAR_STOP_TARGET"));
+});
+
+test("European option expires at Delta 17:30 IST using supplied exchange settlement price", () => {
+  const expiryAt = zonedDateTimeToEpoch("2026-12-16", "17:30", TZ);
+  const start = expiryAt - 30 * 60_000;
+  const option = instrument("C-BTC-100-161226", "call", 100, expiryAt, 20);
+  const optionBars = Array.from({ length: 10 }, (_, i) => candle(expiryAt - (10 - i) * 60_000, 10));
+  const underlying = Array.from({ length: 31 }, (_, i) => candle(start + i * 60_000, 120));
+  const dataset: MarketDataset = {
+    source: "synthetic", exchange: "fixture", resolution: "1m", timezone: TZ,
+    range: { startAt: start, endAt: expiryAt }, instruments: [option],
+    optionCandles: { [option.symbol]: optionBars }, underlyingCandles: { BTC: underlying },
+  };
+  const strategy = baseStrategy(start, expiryAt);
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "17:20", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "expiry-test", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.totalTrades, 1);
+  assert.equal(result.trades[0]?.exitReason, "expiry_settlement");
+  assert.equal(result.trades[0]?.exitPrice, 20);
+  assert.ok(Math.abs(result.trades[0]!.grossPnl - 10) < 1e-12);
+  assert.ok(!result.warnings.some((warning) => warning.code === "APPROXIMATE_EXPIRY_TWAP"));
+});
+
+test("time-zone conversion schedules local wall-clock times correctly", () => {
+  const scheduledAt = zonedDateTimeToEpoch("2026-12-15", "09:00", "Asia/Kolkata");
+  assert.equal(new Date(scheduledAt).toISOString(), "2026-12-15T03:30:00.000Z");
+});
+
+test("position-closed event can schedule a delayed re-entry after a stop-loss", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const bars = [
+    candle(t0, 100, 101, 99, 100),
+    candle(t0 + 60_000, 100, 102, 80, 85),
+    candle(t0 + 2 * 60_000, 100, 102, 98, 101),
+    candle(t0 + 3 * 60_000, 100, 102, 98, 101),
+    candle(t0 + 4 * 60_000, 100, 102, 98, 101),
+  ];
+  const dataset = baseDataset({ [call.symbol]: bars }, [call], 5);
+  const leg = {
+    id: "call",
+    side: "buy" as const,
+    contracts: 1,
+    selector: { underlying: "BTC", right: "call" as const, expiry: { kind: "nearest" as const }, strike: { kind: "atm" as const } },
+    risk: { stopLossPct: 0.1 },
+  };
+  const strategy = baseStrategy(t0, t0 + 4 * 60_000);
+  strategy.rules = [
+    {
+      id: "initial-entry",
+      trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+      actions: [{ type: "open_position", groupId: "re-entry", legs: [leg] }],
+    },
+    {
+      id: "re-enter-after-stop",
+      trigger: { type: "position_closed" },
+      condition: { type: "compare", left: { type: "event", field: "closeReason" }, operator: "eq", right: "stop_loss" },
+      actions: [{ type: "open_position", groupId: "re-entry", legs: [leg] }],
+    },
+    {
+      id: "scheduled-exit",
+      trigger: { type: "time", at: "09:03", timezone: TZ, frequency: "once" },
+      actions: [{ type: "close_position", groupId: "re-entry", reason: "scheduled_exit" }],
+    },
+  ];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills.filter((fill) => fill.action === "open").length, 2);
+  assert.equal(result.trades.length, 2);
+  assert.equal(result.trades[0]?.exitReason, "stop_loss");
+  assert.equal(result.trades[1]?.exitReason, "scheduled_exit");
+});
+
+test("trailing stop uses the previous completed bar's high, not same-bar future information", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const bars = [
+    candle(t0, 100, 120, 95, 115),
+    candle(t0 + 60_000, 115, 116, 108, 110),
+    candle(t0 + 2 * 60_000, 110, 112, 107, 108),
+  ];
+  const dataset = baseDataset({ [call.symbol]: bars }, [call], 3);
+  const strategy = baseStrategy(t0, t0 + 2 * 60_000);
+  strategy.rules = [{
+    id: "trailing-entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "trail", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+      risk: { stopLossPct: 0.1, trailingStopPct: 0.1, trailingActivationPct: 0.1 },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.trades.length, 1);
+  assert.equal(result.trades[0]?.exitReason, "trailing_stop");
+  assert.equal(result.trades[0]?.exitPrice, 108);
+});
+
+test("estimated margin utilization can reject an entire option package", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const dataset = baseDataset({ [call.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 10)) }, [call]);
+  const strategy = baseStrategy();
+  strategy.margin = { enabled: true, maxMarginUtilization: 0.01, shortInitialMarginRate: 0.005 };
+  strategy.rules = [{
+    id: "short-entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "short-call", legs: [{
+      id: "call", side: "sell", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills.length, 0);
+  assert.ok(result.warnings.some((warning) => warning.code === "MARGIN_LIMIT_REJECTED"));
+});
+
+test("premium selector chooses the closest contract premium at the scheduled entry", () => {
+  const low = instrument("C-BTC-100-181226", "call", 100);
+  const middle = instrument("C-BTC-105-181226", "call", 105);
+  const high = instrument("C-BTC-110-181226", "call", 110);
+  const dataset = baseDataset({
+    [low.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 8)),
+    [middle.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 14)),
+    [high.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 22)),
+  }, [low, middle, high]);
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "premium-entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "premium", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "premium", target: 15, maxDifference: 2 } },
+    }] }],
+  }];
+
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills.length, 1);
+  assert.equal(result.fills[0]?.symbol, middle.symbol);
+});
+
+test("mark-price maintenance breach schedules a conservative estimated liquidation", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  call.initialMarginRate = 0.005;
+  call.maintenanceMarginRate = 0.0025;
+  const traded = [
+    candle(t0, 10, 10, 10, 10),
+    candle(t0 + 60_000, 10, 120, 10, 120),
+    candle(t0 + 2 * 60_000, 125, 126, 124, 125),
+    candle(t0 + 3 * 60_000, 125, 126, 124, 125),
+  ];
+  const mark = [
+    candle(t0, 10, 10, 10, 10),
+    candle(t0 + 60_000, 10, 120, 10, 120),
+    candle(t0 + 2 * 60_000, 125, 126, 124, 125),
+    candle(t0 + 3 * 60_000, 125, 126, 124, 125),
+  ];
+  const dataset = baseDataset({ [call.symbol]: traded }, [call], 4);
+  dataset.markCandles = { [call.symbol]: mark };
+  const strategy = baseStrategy(t0, t0 + 3 * 60_000);
+  strategy.startingCapital = 100;
+  strategy.margin = { liquidationPenaltyRate: 0.001 };
+  strategy.rules = [{
+    id: "short-entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "short-call", legs: [{
+      id: "call", side: "sell", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.totalTrades, 1);
+  assert.equal(result.trades[0]?.exitReason, "liquidation");
+  assert.equal(result.trades[0]?.exitAt, t0 + 2 * 60_000);
+  assert.ok((result.trades[0]?.liquidationPenalty ?? 0) > 0);
+  assert.ok(result.warnings.some((warning) => warning.code === "ESTIMATED_LIQUIDATION"));
+  assert.equal(result.openPositions.length, 0);
+});
+
+test("a scheduled nested open action is included in the market-data timeline dependencies", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const dataset = baseDataset({
+    [call.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 10)),
+  }, [call]);
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "delayed-entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{
+      type: "schedule",
+      delayMinutes: 1,
+      actions: [{ type: "open_position", groupId: "scheduled", legs: [{
+        id: "call", side: "buy", contracts: 1,
+        selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+      }] }],
+    }],
+  }];
+
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills.length, 1);
+  assert.equal(result.fills[0]?.timestamp, t0 + 60_000);
+});
+
+test("multi-leg group stop-loss measures combined net P&L and closes every leg together", () => {
+  const call = instrument("C-BTC-110-181226", "call", 110);
+  const put = instrument("P-BTC-90-181226", "put", 90);
+  const callBars = [
+    candle(t0, 10, 10, 10, 10),
+    candle(t0 + 60_000, 10, 20, 10, 20),
+    candle(t0 + 2 * 60_000, 21, 22, 20, 21),
+    candle(t0 + 3 * 60_000, 21, 22, 20, 21),
+  ];
+  const putBars = [
+    candle(t0, 10, 10, 10, 10),
+    candle(t0 + 60_000, 10, 10, 10, 10),
+    candle(t0 + 2 * 60_000, 10, 10, 10, 10),
+    candle(t0 + 3 * 60_000, 10, 10, 10, 10),
+  ];
+  const dataset = baseDataset({ [call.symbol]: callBars, [put.symbol]: putBars }, [call, put], 4);
+  const strategy = baseStrategy(t0, t0 + 3 * 60_000);
+  strategy.rules = [{
+    id: "short-strangle",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{
+      type: "open_position",
+      groupId: "strangle",
+      groupRisk: { maxLoss: 5 },
+      legs: [
+        { id: "call", side: "sell", contracts: 1, selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "fixed", value: 110 } } },
+        { id: "put", side: "sell", contracts: 1, selector: { underlying: "BTC", right: "put", expiry: { kind: "nearest" }, strike: { kind: "fixed", value: 90 } } },
+      ],
+    }],
+  }];
+
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.totalTrades, 2);
+  assert.ok(result.trades.every((trade) => trade.exitReason === "strategy_stop_loss"));
+  assert.ok(result.trades.every((trade) => trade.exitAt === t0 + 2 * 60_000));
+  assert.equal(result.openPositions.length, 0);
+  assert.ok(result.warnings.some((warning) => warning.code === "GROUP_RISK_EXIT_QUEUED"));
+});
+
+test("quote-to-account FX converts P&L and fees consistently", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const bars = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, i < 5 ? 10 : 12));
+  const dataset = baseDataset({ [call.symbol]: bars }, [call]);
+  const strategy = baseStrategy(t0, t0 + 9 * 60_000);
+  strategy.margin = { quoteToAccountFx: 80 };
+  strategy.rules = [{
+    id: "fx-test",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "fx", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }, {
+    id: "fx-close",
+    trigger: { type: "time", at: "09:05", timezone: TZ, frequency: "once" },
+    actions: [{ type: "close_position", groupId: "fx" }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.trades[0]?.grossPnl, 160);
+  assert.ok(Math.abs(result.totalFees - 1.888) < 1e-9);
+});
+
+test("completed-bar condition enters on the following minute open, not the completed candle close", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const bars = Array.from({ length: 4 }, (_, index) => candle(t0 + index * 60_000, 10 + index, 11 + index, 9 + index, 10 + index));
+  const dataset = baseDataset({ [call.symbol]: bars }, [call], 4);
+  dataset.underlyingCandles.BTC = [
+    candle(t0, 100, 102, 99, 101),
+    candle(t0 + 60_000, 101, 103, 100, 102),
+    candle(t0 + 120_000, 102, 104, 101, 103),
+    candle(t0 + 180_000, 103, 105, 102, 104),
+  ];
+  const strategy = baseStrategy(t0, t0 + 3 * 60_000);
+  strategy.rules = [{
+    id: "bar-close-breakout",
+    trigger: { type: "bar_close" },
+    condition: {
+      type: "compare",
+      left: { type: "underlying", symbol: "BTC", field: "close" },
+      operator: "gt",
+      right: 100,
+    },
+    actions: [{
+      type: "open_position",
+      groupId: "next-minute-entry",
+      legs: [{
+        id: "long-call",
+        side: "buy",
+        contracts: 1,
+        selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+      }],
+    }],
+  }];
+
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills[0]?.timestamp, t0 + 60_000);
+  assert.equal(result.fills[0]?.price, 11);
+});
+
+test("partial close creates a closed trade for the closed quantity and retains the remainder", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const bars = Array.from({ length: 5 }, (_, index) => candle(t0 + index * 60_000, 10 + index, 11 + index, 9 + index, 10 + index));
+  const dataset = baseDataset({ [call.symbol]: bars }, [call], 5);
+  const strategy = baseStrategy(t0, t0 + 4 * 60_000);
+  strategy.rules = [
+    {
+      id: "open-two",
+      trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+      actions: [{
+        type: "open_position",
+        groupId: "scale-out",
+        legs: [{
+          id: "long-call",
+          side: "buy",
+          contracts: 2,
+          selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+        }],
+      }],
+    },
+    {
+      id: "close-one",
+      trigger: { type: "time", at: "09:02", timezone: TZ, frequency: "once" },
+      actions: [{ type: "close_position", groupId: "scale-out", contracts: 1, reason: "rule_exit" }],
+    },
+  ];
+
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.trades.length, 1);
+  assert.equal(result.trades[0]?.contracts, 1);
+  assert.equal(result.openPositions.length, 1);
+  assert.equal(result.openPositions[0]?.contracts, 1);
+});
+
+test("dated fee schedule switches the taker fee rate at its effective timestamp", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const bars = Array.from({ length: 4 }, (_, index) => candle(t0 + index * 60_000, 10, 10, 10, 10));
+  const dataset = baseDataset({ [call.symbol]: bars }, [call], 4);
+  const strategy = baseStrategy(t0, t0 + 3 * 60_000);
+  strategy.feeSchedule = [
+    { effectiveFrom: t0, takerNotionalFeeRate: 0.001, premiumCapRate: 0.9, gstRate: 0 },
+    { effectiveFrom: t0 + 2 * 60_000, takerNotionalFeeRate: 0.002, premiumCapRate: 0.9, gstRate: 0 },
+  ];
+  strategy.rules = [
+    {
+      id: "entry",
+      trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+      actions: [{
+        type: "open_position",
+        groupId: "dated-fees",
+        legs: [{
+          id: "call",
+          side: "buy",
+          contracts: 1,
+          selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+        }],
+      }],
+    },
+    {
+      id: "exit",
+      trigger: { type: "time", at: "09:02", timezone: TZ, frequency: "once" },
+      actions: [{ type: "close_position", groupId: "dated-fees", reason: "scheduled_exit" }],
+    },
+  ];
+
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills.length, 2);
+  assert.ok(Math.abs(result.fills[0]!.fee - 0.1) < 1e-12);
+  assert.ok(Math.abs(result.fills[1]!.fee - 0.2) < 1e-12);
+});
+
+test("mark price triggers a stop but traded-price OHLC supplies the conservative fill proxy", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const optionBars = [
+    candle(t0, 10, 10, 10, 10),
+    candle(t0 + 60_000, 10, 15, 9, 14),
+    candle(t0 + 120_000, 14, 14, 14, 14),
+  ];
+  const markBars = [
+    candle(t0, 10, 10, 10, 10),
+    candle(t0 + 60_000, 10, 14, 10, 13),
+    candle(t0 + 120_000, 13, 13, 13, 13),
+  ];
+  const dataset = baseDataset({ [call.symbol]: optionBars }, [call], 3);
+  dataset.markCandles = { [call.symbol]: markBars };
+  const strategy = baseStrategy(t0, t0 + 2 * 60_000);
+  strategy.rules = [{
+    id: "open-short-with-mark-stop",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{
+      type: "open_position",
+      groupId: "mark-trigger",
+      legs: [{
+        id: "short-call",
+        side: "sell",
+        contracts: 1,
+        selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+        risk: { stopLossPct: 0.3, triggerSource: "mark" },
+      }],
+    }],
+  }];
+
+  const result = new OptionsBacktester().run(dataset, strategy);
+  const closingFill = result.fills.find((fill) => fill.action === "close");
+  assert.equal(closingFill?.price, 15);
+  assert.ok(result.warnings.some((warning) => warning.code === "MARK_TRIGGER_TRADE_FILL_PROXY"));
+});
+
+test("ATM straddle premium entry filter skips sessions above the configured premium threshold", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const put = instrument("P-BTC-100-181226", "put", 100);
+  const optionBars = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 10));
+  const putBars = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 15));
+  const dataset = baseDataset({ [call.symbol]: optionBars, [put.symbol]: putBars }, [call, put]);
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "entry-filtered-by-atm-premium",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    condition: {
+      type: "compare",
+      left: { type: "option_metric", field: "atm_straddle_premium", underlying: "BTC", priceSource: "traded" },
+      operator: "lte",
+      right: 20,
+    },
+    actions: [{ type: "open_position", groupId: "filtered", legs: [{
+      id: "call", side: "sell", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }, {
+      id: "put", side: "sell", contracts: 1,
+      selector: { underlying: "BTC", right: "put", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+  const engine = new OptionsBacktester();
+  const skipped = engine.run(dataset, strategy);
+  assert.equal(skipped.fills.length, 0);
+  strategy.rules[0]!.condition = {
+    type: "compare",
+    left: { type: "option_metric", field: "atm_straddle_premium", underlying: "BTC", priceSource: "traded" },
+    operator: "lte",
+    right: 30,
+  };
+  const accepted = engine.run(dataset, strategy);
+  assert.equal(accepted.fills.filter((fill) => fill.action === "open").length, 2);
+});
+
+test("underlying momentum filter uses only completed close-to-close candles", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const dataset = baseDataset({ [call.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 10)) }, [call]);
+  dataset.underlyingCandles.BTC = [
+    candle(t0, 100, 100, 100, 100),
+    candle(t0 + 60_000, 100, 101, 100, 101),
+    candle(t0 + 120_000, 103, 104, 102, 103),
+    ...Array.from({ length: 7 }, (_, i) => candle(t0 + (i + 3) * 60_000, 103)),
+  ];
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "momentum-entry",
+    trigger: { type: "time", at: "09:02", timezone: TZ, frequency: "once" },
+    condition: {
+      type: "compare",
+      left: { type: "underlying_change_pct", symbol: "BTC", lookbackMinutes: 1 },
+      operator: "gte",
+      right: 0.5,
+    },
+    actions: [{ type: "open_position", groupId: "momentum", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills.filter((fill) => fill.action === "open").length, 1);
+  assert.equal(result.fills[0]?.timestamp, t0 + 2 * 60_000);
+});
+
+test("position-closed rule can move remaining group legs' stop to their own entry premium", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const put = instrument("P-BTC-100-181226", "put", 100);
+  const callBars = [
+    candle(t0, 10),
+    candle(t0 + 60_000, 10, 16, 9, 12),
+    candle(t0 + 2 * 60_000, 12),
+    candle(t0 + 3 * 60_000, 12),
+    candle(t0 + 4 * 60_000, 12),
+  ];
+  const putBars = [
+    candle(t0, 10),
+    candle(t0 + 60_000, 10, 10, 8, 9),
+    candle(t0 + 2 * 60_000, 11, 12, 9, 11),
+    candle(t0 + 3 * 60_000, 11),
+    candle(t0 + 4 * 60_000, 11),
+  ];
+  const dataset = baseDataset({ [call.symbol]: callBars, [put.symbol]: putBars }, [call, put], 5);
+  const strategy = baseStrategy(t0, t0 + 4 * 60_000);
+  strategy.rules = [
+    {
+      id: "entry",
+      trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+      actions: [{ type: "open_position", groupId: "straddle", legs: [
+        { id: "call", side: "sell", contracts: 1, selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } }, risk: { stopLossPct: 0.5 } },
+        { id: "put", side: "sell", contracts: 1, selector: { underlying: "BTC", right: "put", expiry: { kind: "nearest" }, strike: { kind: "atm" } } },
+      ] }],
+    },
+    {
+      id: "move-other-leg-to-cost",
+      trigger: { type: "position_closed" },
+      condition: { type: "all", conditions: [
+        { type: "compare", left: { type: "event", field: "closedGroupId" }, operator: "eq", right: "straddle" },
+        { type: "compare", left: { type: "event", field: "closeReason" }, operator: "eq", right: "stop_loss" },
+      ] },
+      actions: [{ type: "move_group_stop_to_cost", groupId: "straddle", triggerSource: "traded" }],
+    },
+  ];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.trades.length, 2);
+  assert.equal(result.trades[0]?.legId, "call");
+  assert.equal(result.trades[1]?.legId, "put");
+  assert.equal(result.trades[1]?.exitReason, "stop_loss");
+  assert.ok(result.warnings.some((warning) => warning.code === "GROUP_LEGS_STOP_MOVED_TO_COST"));
+});
+
+
+test("custom weekday selection fires only on the configured local weekday", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const dataset = baseDataset({ [call.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 10)) }, [call]);
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "tuesday-only-entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "weekdays", weekdays: [2] },
+    actions: [{ type: "open_position", groupId: "weekday", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+  const tuesday = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(tuesday.fills.filter((fill) => fill.action === "open").length, 1);
+  strategy.rules[0]!.trigger = { type: "time", at: "09:00", timezone: TZ, frequency: "weekdays", weekdays: [1] };
+  const monday = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(monday.fills.length, 0);
+});
+
+test("absolute option-premium stop and target values trigger without percentage conversion", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const bars = [
+    candle(t0, 100),
+    candle(t0 + 60_000, 100, 121, 99, 118),
+    candle(t0 + 2 * 60_000, 118),
+  ];
+  const dataset = baseDataset({ [call.symbol]: bars }, [call], 3);
+  const strategy = baseStrategy(t0, t0 + 2 * 60_000);
+  strategy.rules = [{
+    id: "absolute-premium-target",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "premium-target", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+      risk: { takeProfitPremium: 120 },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.trades.length, 1);
+  assert.equal(result.trades[0]?.exitReason, "take_profit");
+  assert.equal(result.trades[0]?.exitPrice, 120);
+});
+
+test("absolute option-premium stop-loss closes a long option at its configured premium", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const bars = [
+    candle(t0, 100),
+    candle(t0 + 60_000, 100, 105, 89, 94),
+    candle(t0 + 2 * 60_000, 94),
+  ];
+  const dataset = baseDataset({ [call.symbol]: bars }, [call], 3);
+  const strategy = baseStrategy(t0, t0 + 2 * 60_000);
+  strategy.rules = [{
+    id: "absolute-premium-stop",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "premium-stop", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+      risk: { stopLossPremium: 90 },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.trades.length, 1);
+  assert.equal(result.trades[0]?.exitReason, "stop_loss");
+  assert.equal(result.trades[0]?.exitPrice, 90);
+});

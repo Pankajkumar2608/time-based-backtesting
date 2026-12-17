@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#090d14" />
+  <meta name="description" content="Tradzy Options Lab — time-based options strategy backtesting" />
+  <title>Tradzy Options Lab</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand-lockup">
+        <div class="brand-mark">T<span>.</span></div>
+        <div><div class="brand-name">tradzy<span>lab</span></div><div class="brand-subtitle">QUANT TOOLS</div></div>
+      </div>
+
+      <div class="workspace-label">WORKSPACE</div>
+      <nav class="side-nav" aria-label="Main navigation">
+        <button class="nav-item active" data-tab="builder"><span class="nav-icon">⌘</span><span>Strategy builder</span><span class="nav-count">01</span></button>
+        <button class="nav-item" data-tab="data"><span class="nav-icon">▤</span><span>Market data</span></button>
+        <button class="nav-item" data-tab="results"><span class="nav-icon">↗</span><span>Backtest results</span></button>
+      </nav>
+
+      <div class="sidebar-bottom">
+        <div class="engine-status"><span class="status-dot"></span><div><strong>Engine ready</strong><small>Event-driven · 1m OHLC</small></div></div>
+        <div class="sidebar-version">OPTIONS LAB <span>v0.3.1</span></div>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="mobile-brand"><div class="brand-mark">T<span>.</span></div><strong>tradzy lab</strong></div>
+        <div class="breadcrumbs"><span>RESEARCH</span><span class="crumb-sep">/</span><strong>OPTIONS BACKTESTER</strong></div>
+        <div class="topbar-actions">
+          <div class="connection-pill" id="connectionPill"><span class="status-dot"></span><span id="connectionText">Connecting…</span></div>
+          <button class="icon-button" id="tokenButton" title="App access token" aria-label="App access token">⌑</button>
+          <button class="avatar">PK</button>
+        </div>
+      </header>
+
+      <section class="page-heading">
+        <div>
+          <div class="eyebrow"><span class="eyebrow-line"></span> STRATEGY RESEARCH / DELTA OPTIONS</div>
+          <h1>Options <span>Backtester</span></h1>
+          <p>Build, simulate and inspect time-based options strategies against historical market data.</p>
+        </div>
+        <div class="heading-meta"><div class="meta-label">SIMULATION MODE</div><div class="meta-value"><span class="pulse-dot"></span> EVENT-DRIVEN</div><div class="meta-foot">No indicator signals required</div></div>
+      </section>
+
+      <div class="tabbar">
+        <button class="top-tab active" data-tab="builder"><span>01</span> Builder</button>
+        <button class="top-tab" data-tab="data"><span>02</span> Data manager <b id="datasetTabCount">0</b></button>
+        <button class="top-tab" data-tab="results"><span>03</span> Results</button>
+        <div class="tabbar-spacer"></div>
+        <div class="timezone-chip">◷ <span id="timezoneChip">Asia/Kolkata</span></div>
+      </div>
+
+      <section class="view active" id="view-builder">
+        <section class="option-chain-panel">
+          <details id="optionChainDetails">
+            <summary><span>OPTION CHAIN</span><span id="chainMeta">Historical snapshot · collapsed · click to expand</span></summary>
+            <div class="chain-toolbar"><label class="field"><span>Expiry</span><select id="chainExpiry"><option value="0">Nearest available</option></select></label><small>Values come from your selected historical dataset, not live exchange quotes.</small><button type="button" id="loadOptionChainButton" class="secondary-button small-button">Load chain ↗</button></div>
+            <div id="optionChainContent" class="option-chain-content"><div class="chain-empty">Choose “Load chain” to inspect the selected dataset.</div></div>
+          </details>
+        </section>
+        <div class="workspace-grid">
+          <div class="builder-column">
+            <section class="panel">
+              <div class="panel-heading"><div class="step-mark">01</div><div><h2>Strategy setup</h2><p>Define the market, structure and test window.</p></div><span class="panel-tag">CONFIG</span></div>
+              <div class="form-grid three-col">
+                <label class="field"><span>Strategy name</span><input id="strategyName" value="BTC intraday short strangle" maxlength="80" /></label>
+                <label class="field"><span>Underlying</span><select id="underlying"><option>BTC</option><option>ETH</option><option>SOL</option></select></label>
+                <label class="field"><span>Quick template</span><select id="structure"><option value="short_strangle">Short strangle</option><option value="short_straddle">Short straddle</option><option value="iron_condor">Iron condor</option><option value="iron_fly">Iron fly</option><option value="bull_put_spread">Bull put spread</option><option value="bear_call_spread">Bear call spread</option><option value="long_straddle">Long straddle</option><option value="long_strangle">Long strangle</option><option value="custom">Custom legs</option></select></label>
+                <label class="field"><span>Expiry selection</span><select id="expiry"><option value="nearest">Nearest expiry</option><option value="second_nearest">Second nearest</option><option value="at_least_days">At least N days</option></select></label>
+                <label class="field" id="expiryDaysWrap" hidden><span>Minimum days to expiry</span><input id="expiryDays" type="number" min="1" max="365" value="7" /></label>
+                <label class="field"><span>Starting capital <em>USD</em></span><input id="capital" type="number" min="1" step="any" value="10000" /></label>
+              </div>
+              <div class="section-divider"></div>
+              <div class="legs-header">
+                <div><h3>Option legs <span id="legCount">2 / 6</span></h3><p>Set direction, option type, strike, quantity and independent premium risk for every leg.</p></div>
+                <button class="secondary-button small-button" id="addLegButton" type="button">＋ Add leg</button>
+              </div>
+              <div class="template-strip" aria-label="Option structures">
+                <button type="button" data-template="short_straddle">Short straddle</button>
+                <button type="button" data-template="short_strangle" class="selected">Short strangle</button>
+                <button type="button" data-template="iron_condor">Iron condor</button>
+                <button type="button" data-template="iron_fly">Iron fly</button>
+                <button type="button" data-template="bull_put_spread">Bull put</button>
+                <button type="button" data-template="bear_call_spread">Bear call</button>
+              </div>
+              <div class="legs-table-wrap"><table class="legs-table"><thead><tr><th>DIR</th><th>TYPE</th><th>STRIKE</th><th>STEPS / PRICE</th><th>LOTS</th><th>STOP TYPE / VALUE</th><th>TARGET TYPE / VALUE</th><th></th></tr></thead><tbody id="legsEditor"></tbody></table></div>
+              <div class="section-divider"></div>
+              <div class="subheading-row"><div><h3>Backtest period</h3><p>All wall-clock rules use the selected strategy timezone.</p></div><div class="data-range-pill" id="dataRangePill">No dataset loaded</div></div>
+              <div class="form-grid three-col">
+                <label class="field"><span>From date</span><input id="fromDate" type="date" /></label>
+                <label class="field"><span>To date</span><input id="toDate" type="date" /></label>
+                <label class="field"><span>Strategy timezone</span><select id="timezone"><option value="Asia/Kolkata">Asia/Kolkata (IST)</option><option value="UTC">UTC</option><option value="Asia/Singapore">Asia/Singapore</option><option value="Europe/London">Europe/London</option><option value="America/New_York">America/New_York</option></select></label>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-heading"><div class="step-mark">02</div><div><h2>Time rules</h2><p>Entries and exits are clock-driven, not indicator-driven.</p></div><span class="panel-tag">SCHEDULE</span></div>
+              <div class="schedule-row">
+                <div class="schedule-icon entry-icon">↘</div>
+                <div class="schedule-copy"><strong>Open position</strong><small>Enter when the scheduled time is reached</small></div>
+                <label class="time-control"><span>ENTRY TIME</span><input id="entryTime" type="time" value="09:30" /></label>
+              </div>
+              <div class="schedule-connector"><span></span><i></i><span></span></div>
+              <div class="schedule-row">
+                <div class="schedule-icon exit-icon">↗</div>
+                <div class="schedule-copy"><strong>Close position</strong><small>Close all legs in the strategy group</small></div>
+                <label class="time-control"><span>EXIT TIME</span><input id="exitTime" type="time" value="15:15" /></label>
+              </div>
+              <div class="weekday-block"><div class="field-label">ALLOWED ENTRY DAYS</div><div class="weekday-pills" id="weekdayPills"><label><input type="checkbox" value="1" checked><span>MON</span></label><label><input type="checkbox" value="2" checked><span>TUE</span></label><label><input type="checkbox" value="3" checked><span>WED</span></label><label><input type="checkbox" value="4" checked><span>THU</span></label><label><input type="checkbox" value="5" checked><span>FRI</span></label><label><input type="checkbox" value="6" checked><span>SAT</span></label><label><input type="checkbox" value="7" checked><span>SUN</span></label></div></div>
+              <div class="timing-extras"><label class="check-card"><input type="checkbox" id="holdToExpiry"><span><strong>Hold to expiry (cash settlement)</strong><small>Skip scheduled exit and settle using exchange settlement data when available.</small></span></label><label class="field"><span>Max entries per day <em>initial + re-entries</em></span><input id="maxEntries" type="number" min="1" max="100" value="2" /></label></div>
+              <div class="inline-note"><span>ⓘ</span> The strategy clock is evaluated on available 1-minute underlying timestamps. For overnight holds, choose an exit time earlier than entry; for expiry holds, the dataset must include the contract's expiry settlement window.</div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-heading"><div class="step-mark">03</div><div><h2>Risk controls</h2><p>Configure premium-based exits and strategy-level guardrails.</p></div><span class="panel-tag">RISK</span></div>
+              <div class="form-grid three-col">
+                <label class="field"><span>Overall stop-loss <em>account currency</em></span><input id="maxLoss" type="number" min="0" step="any" value="350" /></label>
+                <label class="field"><span>Overall target <em>account currency</em></span><input id="maxProfit" type="number" min="0" step="any" value="250" /></label>
+                <label class="field"><span>Risk trigger price</span><select id="triggerSource"><option value="mark">Mark price</option><option value="traded">Traded price</option></select></label>
+              </div>
+              <div class="section-divider"></div>
+              <div class="rule-grid">
+                <div class="rule-card"><div class="rule-card-title"><strong>Skip-day straddle filter</strong><span class="rule-tag">ENTRY FILTER</span></div><div class="form-grid three-col"><label class="field"><span>Filter</span><select id="straddleFilter"><option value="off">Off · trade every day</option><option value="skip_above">Skip when ATM straddle is above</option><option value="skip_below">Skip when ATM straddle is below</option></select></label><label class="field"><span>Combined premium threshold</span><input id="straddleThreshold" type="number" min="0" step="any" value="500" /></label><label class="field"><span>Premium source</span><select id="straddlePriceSource"><option value="mark">Mark</option><option value="traded">Traded</option></select></label></div><small>Uses the nearest common ATM call + put premium at the scheduled entry. Missing paired prices fail closed (no entry).</small></div>
+                <div class="rule-card"><div class="rule-card-title"><strong>Overall momentum filter</strong><span class="rule-tag">ENTRY FILTER</span></div><div class="form-grid three-col"><label class="field"><span>Trigger</span><select id="momentumMode"><option value="off">Off</option><option value="positive">Positive move at least</option><option value="negative">Negative move at least</option><option value="absolute">Absolute move at least</option></select></label><label class="field"><span>Lookback</span><div class="input-suffix"><input id="momentumLookback" type="number" min="1" max="1440" value="15"/><span>min</span></div></label><label class="field"><span>Threshold</span><div class="input-suffix"><input id="momentumThreshold" type="number" min="0" step="any" value="0.5"/><span>%</span></div></label></div><small>Calculated from completed underlying one-minute closes to prevent using the current candle's future close.</small></div>
+                <div class="rule-card"><div class="rule-card-title"><strong>Leg adjustment</strong><span class="rule-tag">ADJUSTMENT</span></div><label class="check-card"><input type="checkbox" id="trailOtherToCost"/><span><strong>When any leg SL hits, move remaining legs' SL to cost</strong><small>Sets each remaining leg's stop premium to its own entry premium, using the selected trigger source.</small></span></label></div>
+                <div class="rule-card"><div class="rule-card-title"><strong>Re-entry after stop-loss</strong><span class="rule-tag">RE-ENTRY</span></div><div class="form-grid two-col"><label class="check-card"><input type="checkbox" id="reentryEnabled"/><span><strong>Re-enter after all legs are flat</strong><small>Reopens the complete package only after a stop-loss event.</small></span></label><label class="field"><span>Wait before re-entry</span><div class="input-suffix"><input id="reentryDelay" type="number" min="1" max="1440" value="5"/><span>min</span></div></label></div></div>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-heading"><div class="step-mark">04</div><div><h2>Execution assumptions</h2><p>Make fill and fee assumptions explicit for every run.</p></div><span class="panel-tag">FILL MODEL</span></div>
+              <div class="form-grid two-col">
+                <label class="field"><span>Slippage</span><div class="input-suffix"><input id="slippage" type="number" min="0" max="500" step="0.5" value="3" /><span>bps</span></div></label>
+                <label class="field"><span>Intrabar SL / TP conflict</span><select id="conflict"><option value="stop_first">Stop-loss first (conservative)</option><option value="target_first">Take-profit first (optimistic)</option></select></label>
+                <label class="field"><span>Liquidity assumption</span><select id="liquidity"><option value="taker">Taker</option><option value="maker">Maker</option></select></label>
+                <label class="field"><span>Max margin utilization</span><div class="input-suffix"><input id="marginUtil" type="number" min="1" max="100" value="70" /><span>%</span></div></label>
+              </div>
+              <details class="fee-customizer"><summary><span>Delta India fee model</span><span class="fee-default">0.010% / side · 3.5% premium cap · +18% GST</span><b>Customize</b></summary><div class="form-grid three-col fee-fields"><label class="field"><span>Notional fee rate</span><div class="input-suffix"><input id="feeRatePct" type="number" min="0" max="1" step="0.001" value="0.010"/><span>%</span></div></label><label class="field"><span>Premium fee cap</span><div class="input-suffix"><input id="premiumCapPct" type="number" min="0" max="100" step="0.1" value="3.5"/><span>%</span></div></label><label class="field"><span>GST on fee</span><div class="input-suffix"><input id="gstPct" type="number" min="0" max="100" step="0.1" value="18"/><span>%</span></div></label></div><small>Override these assumptions only when the historical fee schedule or your account tier requires it. This does not include account-specific taxes outside the modeled exchange charges.</small></details>
+              <div class="inline-note warning-note"><span>!</span> 1-minute OHLC cannot determine the exact sequence of intrabar movements. Conflicts use the selected assumption; results are not tick-level fills.</div>
+            </section>
+
+            <section class="panel advanced-panel">
+              <button class="advanced-toggle" id="advancedToggle" type="button"><div><span class="step-mark">⌘</span><span><strong>Advanced strategy JSON</strong><small>Inspect or edit the underlying strategy DSL</small></span></div><span class="chevron">⌄</span></button>
+              <div class="advanced-content" id="advancedContent" hidden>
+                <div class="editor-toolbar"><span>STRATEGY.JSON</span><button class="text-button" id="regenerateJson" type="button">↻ Regenerate from form</button></div>
+                <textarea id="strategyJson" spellcheck="false" aria-label="Strategy JSON"></textarea>
+                <div class="editor-help">If you edit the JSON, the next run uses this configuration instead of the visual form.</div>
+              </div>
+            </section>
+          </div>
+
+          <aside class="right-column">
+            <section class="panel data-panel">
+              <div class="panel-heading compact-heading"><div class="data-icon">▤</div><div><h2>Market data</h2><p>Choose the historical dataset to simulate.</p></div></div>
+              <label class="field"><span>Loaded dataset</span><select id="datasetSelect"><option value="">Select a dataset</option></select></label>
+              <div class="dataset-stat-grid" id="datasetStats"><div class="empty-dataset">No market dataset selected</div></div>
+              <div class="data-source-footer"><span class="source-indicator" id="sourceIndicator"></span><span id="sourceLabel">Waiting for dataset</span><button class="text-button" data-open-tab="data">Manage data ↗</button></div>
+            </section>
+
+            <section class="panel run-panel">
+              <div class="run-panel-top"><div><div class="eyebrow">READY TO SIMULATE</div><h2>Run backtest</h2></div><div class="run-symbol">▶</div></div>
+              <p>Run the configured time-based strategy through the selected 1-minute historical dataset.</p>
+              <div class="run-summary" id="runSummary"><div><span>Structure</span><strong>Short strangle</strong></div><div><span>Time window</span><strong>09:30 → 15:15 IST</strong></div><div><span>Risk</span><strong>Leg SL / TP enabled</strong></div></div>
+              <button class="primary-button" id="runButton"><span class="button-icon">▶</span><span>Run backtest</span><kbd>⌘ ↵</kbd></button>
+              <div class="run-hint" id="runHint">Select a dataset to enable simulation.</div>
+              <div class="run-progress" id="runProgress" hidden><div class="progress-bar"><span></span></div><small>Running deterministic simulation…</small></div>
+            </section>
+
+            <section class="panel checklist-panel">
+              <div class="panel-heading compact-heading"><div class="check-icon">✓</div><div><h2>Pre-flight checks</h2><p>Things to verify before trusting results.</p></div></div>
+              <div class="check-row"><span class="check-status" id="checkDataset">○</span><span>Dataset loaded</span></div>
+              <div class="check-row"><span class="check-status" id="checkUnderlying">○</span><span>Underlying candles available</span></div>
+              <div class="check-row"><span class="check-status" id="checkOptions">○</span><span>Option contracts available</span></div>
+              <div class="check-row"><span class="check-status" id="checkMarks">○</span><span>Mark candles for mark-trigger risk</span><em>Optional</em></div>
+            </section>
+
+            <div class="notice-card"><span>i</span><p><strong>Testing environment</strong><br />This lab is for strategy research. Validate data coverage, fees, settlement and execution assumptions before using results for live decisions.</p></div>
+          </aside>
+        </div>
+      </section>
+
+      <section class="view" id="view-data">
+        <div class="data-page-grid">
+          <section class="panel">
+            <div class="panel-heading"><div class="step-mark">01</div><div><h2>Delta Exchange India</h2><p>Fetch 1-minute option and index candles through the public market-data API.</p></div><span class="panel-tag">PUBLIC DATA</span></div>
+            <div class="callout"><span>↗</span><div><strong>Download historical options data</strong><p>Downloads are symbol-by-symbol and can be large. Start with BTC and a smaller symbol cap to validate the workflow.</p></div></div>
+            <div class="form-grid two-col data-download-fields">
+              <label class="field"><span>Lookback period</span><select id="downloadDays"><option value="7">7 days · quick test</option><option value="30" selected>30 days · recommended start</option><option value="60">60 days</option><option value="90">90 days</option><option value="180">180 days</option></select></label>
+              <label class="field"><span>Underlying</span><select id="downloadUnderlying"><option value="BTC">BTC</option><option value="ETH">ETH</option><option value="SOL">SOL</option><option value="BTC,ETH">BTC + ETH</option></select></label>
+              <label class="field"><span>Maximum option symbols</span><input id="maxSymbols" type="number" min="10" max="1000" step="10" value="120" /></label>
+              <label class="field"><span>Strike band around observed spot</span><select id="strikeBand"><option value="0.1">±10%</option><option value="0.2" selected>±20%</option><option value="0.3">±30%</option><option value="0.5">±50%</option></select></label>
+              <label class="field"><span>Request concurrency</span><select id="concurrency"><option value="1">1 · cautious</option><option value="2" selected>2 · balanced</option><option value="3">3 · faster</option></select></label>
+              <label class="check-field"><input type="checkbox" id="includeMarks" checked /><span><strong>Download mark-price candles</strong><small>Recommended for mark-triggered stops and margin checks.</small></span></label>
+            </div>
+            <button class="secondary-button" id="downloadButton"><span>⇩</span> Download from Delta</button>
+            <div class="download-status" id="downloadStatus" hidden><div class="download-status-head"><span class="status-dot"></span><strong id="downloadStatusTitle">Download in progress</strong><span id="downloadStatusTime"></span></div><p id="downloadStatusMessage">Starting…</p><div class="progress-bar indeterminate"><span></span></div></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-heading"><div class="step-mark">02</div><div><h2>Upload a dataset</h2><p>Use your own normalized MarketDataset JSON file.</p></div><span class="panel-tag">CUSTOM DATA</span></div>
+            <div class="upload-zone" id="uploadZone"><div class="upload-icon">⇧</div><strong>Drop dataset JSON here</strong><span>or choose a file from your computer</span><label class="upload-button">Choose JSON file<input type="file" id="datasetFile" accept=".json,application/json" hidden /></label><small>Expected: 1m resolution · instruments · optionCandles · underlyingCandles · range</small></div>
+            <div class="upload-feedback" id="uploadFeedback" aria-live="polite"></div>
+          </section>
+
+          <section class="panel dataset-list-panel">
+            <div class="panel-heading"><div class="step-mark">03</div><div><h2>Available datasets</h2><p>Historical datasets stored by this testing instance.</p></div><button class="text-button" id="refreshData">↻ Refresh</button></div>
+            <div id="datasetList" class="dataset-list"><div class="empty-state">No datasets found. Download Delta data or upload a dataset to begin.</div></div>
+          </section>
+
+          <section class="panel demo-panel">
+            <div class="demo-copy"><span class="demo-tag">INSTANT SMOKE TEST</span><h2>Try the interface first</h2><p>Load a tiny synthetic fixture and run the sample short straddle. It verifies the UI-to-engine path, not market performance.</p></div>
+            <button class="secondary-button" id="loadDemoButton">Load synthetic demo <span>→</span></button>
+          </section>
+        </div>
+      </section>
+
+      <section class="view" id="view-results">
+        <div class="results-header"><div><div class="eyebrow"><span class="eyebrow-line"></span> SIMULATION OUTPUT</div><h2 id="resultTitle">Backtest results</h2><p id="resultSubtitle">Run a strategy to populate performance, trades and execution diagnostics.</p></div><div class="result-actions"><button class="secondary-button small-button" id="downloadResultJson" disabled>⇩ Export JSON</button><button class="secondary-button small-button" id="downloadTradesCsv" disabled>⇩ Trades CSV</button></div></div>
+        <div id="noResults" class="no-results"><div class="no-results-icon">◌</div><h3>No simulation yet</h3><p>Configure a strategy in Builder and run a backtest. Your results will appear here.</p><button class="text-button" data-open-tab="builder">← Back to strategy builder</button></div>
+        <div id="resultContent" hidden>
+          <div class="metric-grid" id="metricGrid"></div>
+          <div class="results-grid">
+            <section class="panel equity-panel"><div class="panel-heading compact-heading"><div><h2>Equity curve</h2><p>Account equity through the simulation window.</p></div><span class="panel-tag" id="equityRangeLabel">1 MIN</span></div><div id="equityChart" class="equity-chart"></div><div class="chart-legend"><span><i class="legend-equity"></i> Equity</span><span><i class="legend-start"></i> Starting capital</span></div></section>
+            <section class="panel execution-panel"><div class="panel-heading compact-heading"><div><h2>Execution summary</h2><p>Costs and run metadata.</p></div></div><div id="executionSummary" class="execution-summary"></div></section>
+          </div>
+          <section class="panel trades-panel"><div class="panel-heading"><div><h2>Simulation ledger</h2><p>Inspect each leg-level trade and its exit reason.</p></div><div class="ledger-filters"><button class="ledger-tab active" data-ledger="trades">Trades <b id="tradeCount">0</b></button><button class="ledger-tab" data-ledger="fills">Fills <b id="fillCount">0</b></button><button class="ledger-tab" data-ledger="warnings">Warnings <b id="warningCount">0</b></button></div></div><div class="table-wrap" id="ledgerContent"></div></section>
+          <section class="panel assumptions-panel"><button class="advanced-toggle" id="assumptionsToggle"><div><span class="step-mark">i</span><span><strong>Execution assumptions & data quality</strong><small>Review model limitations before interpreting the output</small></span></div><span class="chevron">⌄</span></button><div id="assumptionsContent" hidden></div></section>
+        </div>
+      </section>
+
+      <footer class="footer"><span>TRADZY OPTIONS LAB <i>·</i> RESEARCH BUILD</span><span>Historical simulation is not a guarantee of live execution.</span></footer>
+    </main>
+  </div>
+  <div class="toast-region" id="toastRegion" aria-live="polite"></div>
+  <dialog id="tokenDialog" class="token-dialog"><form method="dialog"><div class="dialog-heading"><h3>App access</h3><button class="icon-button" value="cancel" aria-label="Close">×</button></div><p>Only required when the host has APP_TOKEN configured. The token stays in this browser tab.</p><label class="field"><span>APP_TOKEN</span><input id="appTokenInput" type="password" autocomplete="off" placeholder="Enter access token" /></label><div class="dialog-actions"><button class="secondary-button" value="cancel">Cancel</button><button class="primary-button" id="saveTokenButton" value="default">Connect</button></div></form></dialog>
+  <script src="/app.js" defer></script>
+</body>
+</html>
