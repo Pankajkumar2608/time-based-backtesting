@@ -58,7 +58,7 @@ export class MarketDataBook {
       const byTime = new Map<number, Candle>();
       let previous = -Infinity;
       for (const candle of [...candles].sort((a, b) => a.timestamp - b.timestamp)) {
-        validateCandle(candle, `${source}:${symbol}`);
+        validateCandle(candle, `${source}:${symbol}`, source);
         if (candle.timestamp === previous) {
           throw new Error(`Duplicate candle timestamp in ${source}:${symbol}: ${candle.timestamp}`);
         }
@@ -122,13 +122,19 @@ export class MarketDataBook {
   }
 }
 
-export function validateCandle(candle: Candle, label: string): void {
+export function validateCandle(candle: Candle, label: string, source: PriceSource = "traded"): void {
   const fields = [candle.timestamp, candle.open, candle.high, candle.low, candle.close];
   if (fields.some((value) => !Number.isFinite(value))) {
     throw new Error(`Non-finite OHLC value in ${label}`);
   }
-  if (candle.open <= 0 || candle.high <= 0 || candle.low <= 0 || candle.close <= 0) {
-    throw new Error(`Non-positive price in ${label} at ${candle.timestamp}`);
+  const prices = [candle.open, candle.high, candle.low, candle.close];
+  // Option premiums can print at 0 (worthless / expired OTM). Underlying index prices cannot.
+  if (source === "underlying") {
+    if (prices.some((value) => value <= 0)) {
+      throw new Error(`Non-positive price in ${label} at ${candle.timestamp}`);
+    }
+  } else if (prices.some((value) => value < 0)) {
+    throw new Error(`Negative price in ${label} at ${candle.timestamp}`);
   }
   if (candle.high < Math.max(candle.open, candle.close, candle.low)) {
     throw new Error(`Invalid high in ${label} at ${candle.timestamp}`);

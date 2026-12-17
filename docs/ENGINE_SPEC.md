@@ -88,7 +88,7 @@ Product metadata margin rates take precedence. If absent, the default short-opti
 
 ## Data validation
 
-The market-data book rejects duplicate symbol/time candles, non-finite prices, invalid OHLC ordering, non-positive prices and invalid volumes. The downloader records data gaps but does not synthesize data. Entry packages require a current option candle for all legs. Mark-trigger rules require actual mark candles and do not silently fall back to traded candles. If a current mark candle is missing during MTM / margin processing, the engine flags it and uses the current traded close instead of carrying a stale mark forward.
+The market-data book rejects duplicate symbol/time candles, non-finite prices, invalid OHLC ordering, negative option premiums, non-positive underlying prices and invalid volumes. Option traded and mark candles may be zero because a contract can expire worthless. The downloader records data gaps but does not synthesize data. Entry packages require a current option candle for all legs. Mark-trigger rules require actual mark candles and do not silently fall back to traded candles. If a current mark candle is missing during MTM / margin processing, the engine flags it and uses the current traded close instead of carrying a stale mark forward.
 
 ## Extension rules
 
