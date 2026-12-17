@@ -622,7 +622,10 @@
 
   async function runBacktest() {
     const button = $("runButton");
-    if (button.disabled) return;
+    if (button.disabled) {
+      toast($("runHint").textContent || "Select a dataset before running a backtest.", "warning");
+      return;
+    }
     button.disabled = true;
     $("runProgress").hidden = false;
     $("runHint").textContent = "Running…";
