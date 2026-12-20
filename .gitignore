@@ -2,5 +2,7 @@
 /dist/
 /data/
 /results/
+/logs/
+.env
 *.log
 .DS_Store

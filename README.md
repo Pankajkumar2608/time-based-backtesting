@@ -1,5 +1,194 @@
 # Tradzy Options Backtester
 
+## Server setup (end to end)
+
+Use a 4 GB RAM machine with at least 50 GB free disk. Ubuntu 22.04+. Open ports 80 and 443. Keep 3010 on localhost behind Nginx. The Next.js app must call this service over HTTPS in production.
+
+Repo: `https://github.com/Pankajkumar2608/time-based-backtesting.git`
+
+### 1. Packages
+
+```bash
+sudo apt update
+sudo apt install -y ca-certificates curl git nginx docker.io docker-compose-v2
+sudo systemctl enable --now docker nginx
+sudo usermod -aG docker "$USER"
+newgrp docker
+docker --version
+docker compose version
+```
+
+If `docker compose` is missing, install `docker-compose-v2` again or use `docker-compose`.
+
+If you see `permission denied` on `/var/run/docker.sock`:
+
+```bash
+sudo usermod -aG docker "$USER"
+newgrp docker
+docker ps
+```
+
+Or run compose with sudo until you log out and back in: `sudo docker compose up -d --build`.
+
+### 2. Clone and env
+
+```bash
+sudo mkdir -p /opt/options-backtester
+sudo chown "$USER":"$USER" /opt/options-backtester
+git clone https://github.com/Pankajkumar2608/time-based-backtesting.git /opt/options-backtester
+cd /opt/options-backtester
+cp .env.example .env
+openssl rand -hex 32
+nano .env
+```
+
+Set:
+
+```bash
+PORT=3010
+DATA_DIR=./data/r2-cache
+RESULTS_DIR=./results
+OPTIONS_BACKTEST_INTERNAL_KEY=<the openssl value, 32+ chars>
+OPTIONS_SERIES_CACHE=128
+R2_ENDPOINT_URL=<same R2 endpoint as the Python backend>
+R2_ACCESS_KEY_ID=<same R2 key>
+R2_SECRET_ACCESS_KEY=<same R2 secret>
+R2_BUCKET_NAME=tradzy-data
+```
+
+Do not commit `.env`.
+
+### 3. Start the API
+
+```bash
+cd /opt/options-backtester
+docker compose up -d --build
+curl -s http://127.0.0.1:3010/api/health
+```
+
+Health should return `"ok": true`.
+
+### 4. Fill 180 days of BTC and ETH into R2
+
+This downloads Delta history, writes parquet, and uploads to `tradzy-data`. Leave it in the background.
+
+```bash
+cd /opt/options-backtester
+docker compose --profile jobs run -d --name options-backfill options-backfill
+docker logs -f options-backfill
+```
+
+When it finishes, the log prints object counts and size. Confirm:
+
+```bash
+docker compose exec options-backtester node dist/src/cli/sync-options-r2.js measure --underlyings BTC,ETH
+```
+
+The API reads `/var/data/r2-cache` on the same Docker volume, so a finished backfill is already on disk. If the cache is empty later:
+
+```bash
+docker compose exec options-backtester node dist/src/cli/sync-options-r2.js pull --underlyings BTC,ETH
+```
+
+Check loaded ranges (replace the key):
+
+```bash
+curl -s -H "X-Internal-Secret: YOUR_OPTIONS_BACKTEST_INTERNAL_KEY" http://127.0.0.1:3010/api/status
+```
+
+### 5. HTTPS
+
+Point a DNS A record at this server, then:
+
+```bash
+sudo tee /etc/nginx/sites-available/options-backtester >/dev/null <<'EOF'
+server {
+    listen 80;
+    server_name options.yourdomain.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:3010;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 120s;
+    }
+}
+EOF
+sudo ln -sf /etc/nginx/sites-available/options-backtester /etc/nginx/sites-enabled/options-backtester
+sudo nginx -t && sudo systemctl reload nginx
+sudo apt install -y certbot python3-certbot-nginx
+sudo certbot --nginx -d options.yourdomain.com
+curl -s https://options.yourdomain.com/api/health
+```
+
+### 6. Point Tradzy at this host
+
+On the Next.js host / Vercel env:
+
+```bash
+OPTIONS_BACKTEST_API_URL=https://options.yourdomain.com
+OPTIONS_BACKTEST_INTERNAL_KEY=<same key as the options server .env>
+```
+
+Redeploy Next.js after changing those.
+
+### 7. Nightly top-up
+
+```bash
+sudo crontab -e
+```
+
+```cron
+15 1 * * * cd /opt/options-backtester && docker compose exec -T options-backtester node dist/src/cli/sync-options-r2.js sync --underlyings BTC,ETH >> /opt/options-backtester/logs/sync.log 2>&1
+```
+
+```bash
+mkdir -p /opt/options-backtester/logs
+```
+
+### Node without Docker
+
+```bash
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs
+cd /opt/options-backtester
+npm install
+npm run build
+sudo tee /etc/systemd/system/options-backtester.service >/dev/null <<EOF
+[Unit]
+Description=Tradzy options backtester
+After=network.target
+
+[Service]
+Type=simple
+User=$USER
+WorkingDirectory=/opt/options-backtester
+EnvironmentFile=/opt/options-backtester/.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node --max-old-space-size=3072 server.mjs
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now options-backtester
+curl -s http://127.0.0.1:3010/api/health
+chmod +x scripts/backfill-r2.sh
+npm run data:backfill:bg
+tail -f logs/backfill.log
+```
+
+Then do the Nginx, Next.js env, and cron steps above. For cron on this path use:
+
+```cron
+15 1 * * * cd /opt/options-backtester && /usr/bin/node dist/src/cli/sync-options-r2.js sync --underlyings BTC,ETH >> /opt/options-backtester/logs/sync.log 2>&1
+```
+
+---
+
 A deterministic, time/event-driven **options strategy** backtester. It is not an indicator backtester and does not require RSI, MACD, moving averages, or indicator-generated signals. Strategies are described as clock events, market/portfolio conditions, and actions over individual option contracts.
 
 The first exchange adapter targets **Delta Exchange India** public market data. The engine itself is exchange-neutral: exchange-specific data, contract specs, fees and settlement are kept behind adapters / metadata.
@@ -237,7 +426,7 @@ Open `http://localhost:3000`. The UI supports:
 
 The app is one Node service; no separate frontend build or database is required. It uses the `DATA_DIR` environment variable for uploaded/downloaded datasets and `RESULTS_DIR` for full backtest results.
 
-For Render, the included `render.yaml` configures a Node web service and a 10 GB persistent disk at `/var/data`. Both datasets and results are stored on that disk. Set or rotate `APP_TOKEN` in the host environment; when configured, the UI prompts for the token and sends it only in API request headers. The token is held in the current browser tab's memory, not local storage. For another host, use Node 22+, run `npm install && npm start`, and set `DATA_DIR` / `RESULTS_DIR` to persistent storage if datasets and results must survive restarts. See [HOSTING.md](HOSTING.md) for deployment steps.
+Production setup is the **Server setup (end to end)** section at the top of this README.
 
 **Security note:** this is a research/testing interface, not a multi-user production service. Keep it behind an access token or private network. Backtest and data-download POST endpoints can consume significant CPU, memory, bandwidth and disk. Start with a 7- or 30-day lookback, monitor storage, and do not expose an unprotected instance publicly.
 
