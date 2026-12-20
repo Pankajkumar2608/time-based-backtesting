@@ -4,6 +4,8 @@ export * from "./exchange/delta-data";
 export * from "./data/market-data";
 export * from "./data/dataset-store";
 export * from "./data/packed-candles";
+export * from "./data/parquet-candles";
+export * from "./data/series-merge";
 export * from "./engine/options-backtester";
 export * from "./report/analytics";
 export * from "./utils/time";

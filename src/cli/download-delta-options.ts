@@ -6,13 +6,13 @@ import { zonedDateTimeToEpoch } from "../utils/time";
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const now = Date.now();
-  const days = numberArg(args, "days", 90);
+  const days = numberArg(args, "days", 180);
   const startAt = args.from ? zonedDateTimeToEpoch(String(args.from), "00:00", "Asia/Kolkata") : now - days * 86_400_000;
   const endAt = args.to ? zonedDateTimeToEpoch(addDays(String(args.to), 1), "00:00", "Asia/Kolkata") - 60_000 : now;
   const underlyings = String(args.underlyings ?? "BTC,ETH").split(",").map((value) => value.trim().toUpperCase()).filter(Boolean);
   const indexSymbols = parsePairs(String(args.indexSymbols ?? "BTC:.DEXBTUSD,ETH:.DEETHUSD,SOL:.DESOLUSD"));
   const includeMarkPrice = !Boolean(args.noMark);
-  const out = resolve(String(args.out ?? "data/datasets/delta-options-90d"));
+  const out = resolve(String(args.out ?? "data/datasets/delta-options-180d"));
 
   if (!(days > 0) || !Number.isFinite(days)) throw new Error("--days must be a positive number");
   console.log(`Downloading Delta India 1m options dataset: ${new Date(startAt).toISOString()} → ${new Date(endAt).toISOString()}`);

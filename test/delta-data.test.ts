@@ -268,7 +268,7 @@ test("directory download writes packed series and lazy-loads option candles", as
     });
     assert.equal(result.instruments.length, 1);
     assert.ok(result.optionCandleCount >= 1);
-    const book = loadMarketDataBook(dir);
+    const book = await loadMarketDataBook(dir);
     assert.equal(book.candle("traded", "C-BTC-100-181226", from)?.close, 100);
     assert.equal(book.candle("mark", "C-BTC-100-181226", from)?.close, 100);
     assert.equal(book.candle("underlying", "BTC", from)?.close, 100);

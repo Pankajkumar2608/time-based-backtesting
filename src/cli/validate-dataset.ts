@@ -6,7 +6,7 @@ async function main(): Promise<void> {
   const fileIndex = args.indexOf("--file");
   const file = resolve(fileIndex >= 0 ? args[fileIndex + 1] ?? "" : "data/datasets/delta-options-90d");
   if (!file) throw new Error("Usage: npm run data:validate -- --file path/to/dataset");
-  const book = loadMarketDataBook(file);
+  const book = await loadMarketDataBook(file);
   const dataset = book.dataset;
   const counts = isDatasetDirectory(file)
     ? await readManifest(file)

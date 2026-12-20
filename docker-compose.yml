@@ -1,0 +1,28 @@
+services:
+  options-backtester:
+    build: .
+    ports:
+      - "3010:3010"
+    env_file:
+      - .env
+    environment:
+      PORT: "3010"
+      DATA_DIR: /var/data/r2-cache
+      RESULTS_DIR: /var/data/results
+    volumes:
+      - options-data:/var/data
+    restart: unless-stopped
+
+  options-backfill:
+    profiles: ["jobs"]
+    build: .
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /var/data/r2-cache
+    volumes:
+      - options-data:/var/data
+    command: ["node", "dist/src/cli/sync-options-r2.js", "backfill", "--days", "180", "--underlyings", "BTC,ETH"]
+
+volumes:
+  options-data:

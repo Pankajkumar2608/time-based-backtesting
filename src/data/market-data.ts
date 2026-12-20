@@ -32,12 +32,14 @@ export class MarketDataBook {
   private readonly packed: Record<PriceSource, Map<string, PackedCandleSeries>>;
   private readonly missing: Record<PriceSource, Set<string>>;
   private readonly lazyDir?: string;
+  private readonly cacheLimit: number;
   private readonly sortedUnderlyingTimestamps: Map<string, Float64Array>;
 
   constructor(dataset: MarketDataset, options: MarketDataBookOptions = {}) {
     if (dataset.resolution !== "1m") throw new Error("Options backtests require 1-minute data");
     this.dataset = dataset;
     this.lazyDir = options.lazyDir;
+    this.cacheLimit = Math.max(32, Number(process.env.OPTIONS_SERIES_CACHE || 128));
     this.instrumentsBySymbol = new Map();
     this.instrumentsByUnderlying = new Map();
     this.missing = { traded: new Set(), mark: new Set(), underlying: new Set() };
@@ -147,7 +149,10 @@ export class MarketDataBook {
 
   private series(source: PriceSource, symbol: string): PackedCandleSeries | undefined {
     const cached = this.packed[source].get(symbol);
-    if (cached) return cached;
+    if (cached) {
+      this.remember(source, symbol, cached);
+      return cached;
+    }
     if (this.missing[source].has(symbol)) return undefined;
     if (!this.lazyDir) return undefined;
     try {
@@ -156,11 +161,23 @@ export class MarketDataBook {
         "utf8",
       )));
       this.validateSeries(loaded, `${source}:${symbol}`, source);
-      this.packed[source].set(symbol, loaded);
+      this.remember(source, symbol, loaded);
       return loaded;
     } catch {
       this.missing[source].add(symbol);
       return undefined;
+    }
+  }
+
+  private remember(source: PriceSource, symbol: string, series: PackedCandleSeries): void {
+    const cache = this.packed[source];
+    if (cache.has(symbol)) cache.delete(symbol);
+    cache.set(symbol, series);
+    if (source === "underlying") return;
+    while (cache.size > this.cacheLimit) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
     }
   }
 }

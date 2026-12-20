@@ -1,42 +1,43 @@
-# Hosting Tradzy Options Lab
+# Hosting the options backtester
 
-## Render (included `render.yaml`)
+Run this on a 4 GB EC2 next to Grid Bot. The Next.js app talks to it over HTTPS with `OPTIONS_BACKTEST_INTERNAL_KEY`. Do not run the 180-day Delta download from a laptop.
 
-1. Push this project to a GitHub repository.
-2. In Render, create a new Blueprint and select that repository.
-3. Review the Node web service and persistent disk described by `render.yaml`, then deploy.
-4. After deployment, open the service's Environment page and copy the generated `APP_TOKEN` value.
-5. Open the app URL, select the key icon in the top bar, paste the token and connect.
-6. Go to **Data manager** and begin with a 7-day BTC download. The app downloads the full near-spot chain for every expiry in that window. Increase the lookback only after checking the host's memory and disk usage.
-
-The blueprint stores datasets and full backtest results on `/var/data` so they survive service restarts. The current deployment uses one Node process; do not scale to multiple instances without moving job state and storage to shared infrastructure.
-
-## Docker
+## Service
 
 ```bash
-docker build -t tradzy-options-lab .
-docker run --rm -p 3000:3000 \
-  -e APP_TOKEN='replace-with-a-long-random-secret' \
-  -e DATA_DIR=/var/data \
-  -e RESULTS_DIR=/var/data/results \
-  -v options-lab-data:/var/data \
-  tradzy-options-lab
+cp .env.example .env
+# set OPTIONS_BACKTEST_INTERNAL_KEY, R2_ENDPOINT_URL, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
+docker compose up -d --build
 ```
 
-Open `http://localhost:3000` and enter the same `APP_TOKEN` via the key icon.
+The API listens on port 3010. Point `OPTIONS_BACKTEST_API_URL` at this host.
 
-## Local run
+## 180-day R2 backfill
+
+History is Snappy parquet in `tradzy-data` under `market_data/delta/options/{BTC|ETH}/`. Run the first fill in the background on this machine:
 
 ```bash
-npm install
-npm start
+chmod +x scripts/backfill-r2.sh
+npm run data:backfill:bg
+tail -f logs/backfill.log
 ```
 
-Open `http://localhost:3000`. For local testing, `APP_TOKEN` can be left unset. See `.env.example` for supported environment variables.
+Docker:
 
-## Resource and safety notes
+```bash
+docker compose --profile jobs run --rm options-backfill
+```
 
-- Start small (7 days, BTC, 50–120 symbols, concurrency 1–2); option product history can create many requests and a large JSON dataset.
-- The server loads the selected dataset into memory for each backtest. Choose a host with enough memory for your data size.
-- Keep `APP_TOKEN` enabled or put the app behind a private network / access proxy. The UI is not a multi-tenant service.
-- Do not commit real downloaded datasets, results or access tokens to source control.
+When it finishes, the log prints object counts and size. Then pull onto the API disk if the cache is empty:
+
+```bash
+npm run data:pull -- --underlyings BTC,ETH
+```
+
+Nightly top-up:
+
+```cron
+15 1 * * * cd /opt/optionsBacktester && /usr/bin/node dist/src/cli/sync-options-r2.js sync >> logs/sync.log 2>&1
+```
+
+Keep `DATA_DIR` the same for the API and the sync job. Default is `data/r2-cache`; Docker uses `/var/data/r2-cache`.

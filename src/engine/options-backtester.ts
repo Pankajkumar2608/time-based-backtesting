@@ -559,7 +559,11 @@ export class OptionsBacktester {
   ): OptionInstrument[] {
     const allowMarkFallback = strategy.execution?.missingOptionCandle === "carry_last_mark_and_warn";
     return market.instruments(leg.selector.underlying)
-      .filter((instrument) => instrument.right === leg.selector.right && instrument.expiryAt > timestamp)
+      .filter((instrument) =>
+        instrument.right === leg.selector.right
+        && instrument.expiryAt > timestamp
+        && (instrument.launchTime ?? 0) <= timestamp
+      )
       .filter((instrument) =>
         market.candle("traded", instrument.symbol, timestamp) !== undefined
         || (allowMarkFallback && (

@@ -12,14 +12,26 @@
     "backtest": "npm run build && node dist/src/cli/run-backtest.js",
     "data:download": "npm run build && node dist/src/cli/download-delta-options.js",
     "data:validate": "npm run build && node dist/src/cli/validate-dataset.js",
-    "start": "npm run build && node --max-old-space-size=8192 server.mjs",
-    "serve": "node --max-old-space-size=8192 server.mjs"
+    "data:sync": "npm run build && node dist/src/cli/sync-options-r2.js sync",
+    "data:backfill": "npm run build && node dist/src/cli/sync-options-r2.js backfill",
+    "data:backfill:bg": "bash scripts/backfill-r2.sh",
+    "data:pull": "npm run build && node dist/src/cli/sync-options-r2.js pull",
+    "data:measure": "npm run build && node dist/src/cli/sync-options-r2.js measure",
+    "start": "npm run build && node --max-old-space-size=3072 server.mjs",
+    "serve": "node --max-old-space-size=3072 server.mjs"
   },
   "devDependencies": {
+    "@types/node": "^26.6.12",
     "typescript": "^5.8.3"
   },
   "engines": {
     "node": ">=20.0.0"
   },
-  "license": "UNLICENSED"
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1194.0",
+    "hyparquet": "^1.35.2",
+    "hyparquet-compressors": "^1.1.5",
+    "hyparquet-writer": "^0.18.10"
+  }
 }

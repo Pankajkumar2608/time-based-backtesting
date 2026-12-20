@@ -9,7 +9,7 @@ async function main(): Promise<void> {
   const dataPath = resolve(String(args.data ?? "data/delta-options-90d/dataset.json"));
   const strategyPath = resolve(String(args.strategy ?? "examples/strategies/time-based-btc-short-strangle.json"));
   const outPath = resolve(String(args.out ?? "results/backtest-result.json"));
-  const book = loadMarketDataBook(dataPath);
+  const book = await loadMarketDataBook(dataPath);
   const dataset = book.dataset;
   const strategy = JSON.parse(await readFile(strategyPath, "utf8")) as BacktestStrategy;
   if (args["use-data-range"] === true || args["use-data-range"] === "true") {
