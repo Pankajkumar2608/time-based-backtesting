@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DeltaIndiaDataClient, selectBacktestChain, selectSpreadInstruments } from "../src/exchange/delta-data";
 
 function jsonResponse(body: unknown): Response {
@@ -8,6 +11,93 @@ function jsonResponse(body: unknown): Response {
     headers: { "content-type": "application/json" },
   });
 }
+
+test("Delta candle adapter waits for limit_reset_in after HTTP 429", async () => {
+  let calls = 0;
+  const fetcher = (async () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ context: { limit_reset_in: 25 }, success: false }), {
+        status: 429,
+        statusText: "Too Many Requests",
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return jsonResponse({
+      success: true,
+      result: [{ time: 1_767_225_600, open: 100, high: 101, low: 99, close: 100, volume: 1 }],
+    });
+  }) as typeof fetch;
+
+  const started = Date.now();
+  const client = new DeltaIndiaDataClient("https://unit.test", fetcher);
+  const candles = await client.getCandles("C-BTC-100-020126", Date.UTC(2026, 0, 1), Date.UTC(2026, 0, 1));
+  assert.equal(calls, 2);
+  assert.equal(candles.length, 1);
+  assert.ok(Date.now() - started >= 25);
+});
+
+test("directory download resumes contracts already saved as parquet", async () => {
+  const from = Date.UTC(2026, 11, 10, 0, 0, 0);
+  const to = from + 60_000;
+  let candleCalls = 0;
+  const fetcher = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v2/products") {
+      return jsonResponse({
+        success: true,
+        result: [{
+          id: 1,
+          symbol: "C-BTC-100-181226",
+          contract_type: "call_options",
+          contract_value: "0.001",
+          tick_size: "0.1",
+          strike_price: "100",
+          launch_time: "2026-12-01T00:00:00Z",
+          settlement_time: Date.UTC(2026, 11, 18, 12, 0, 0),
+          initial_margin: "0.5",
+          maintenance_margin: "0.25",
+          maker_commission_rate: "0.0001",
+          taker_commission_rate: "0.0001",
+          quoting_asset: { symbol: "USD" },
+          settling_asset: { symbol: "USD" },
+        }],
+        meta: { after: null },
+      });
+    }
+    if (url.pathname === "/v2/history/candles") {
+      candleCalls += 1;
+      const start = Number(url.searchParams.get("start"));
+      return jsonResponse({
+        success: true,
+        result: [{ time: start, open: 100, high: 101, low: 99, close: 100, volume: 2 }],
+      });
+    }
+    throw new Error(`Unexpected mock URL: ${url}`);
+  }) as typeof fetch;
+
+  const dir = await mkdtemp(join(tmpdir(), "tradzy-resume-"));
+  const { downloadDeltaIndiaOptionsToDirectory } = await import("../src/exchange/delta-data");
+  const options = {
+    startAt: from,
+    endAt: to,
+    underlyings: ["BTC"],
+    indexSymbols: { BTC: ".DEXBTUSD" },
+    strikeBandPct: 0,
+    includeMarkPrice: true,
+    fetcher,
+    outDir: dir,
+  };
+  try {
+    await downloadDeltaIndiaOptionsToDirectory(options);
+    const firstCalls = candleCalls;
+    assert.ok(firstCalls >= 3);
+    await downloadDeltaIndiaOptionsToDirectory(options);
+    assert.equal(candleCalls, firstCalls + 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("Delta candle adapter chunks a 2,001-minute request into 2,000 + 1 candles", async () => {
   const startAt = Date.UTC(2026, 0, 1, 0, 0, 0);

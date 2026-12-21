@@ -1,6 +1,9 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { Candle, MarketDataset, OptionInstrument } from "../domain/types";
 import { writeDatasetManifest, writePackedSeries, type DatasetManifest } from "../data/dataset-store";
 import { packCandleObjects, packedLength, packedMissingMinutes, unpackAll, type PackedCandleSeries } from "../data/packed-candles";
+import { parquetFileName, readParquetSeries } from "../data/parquet-candles";
 import { parseDeltaOptionSymbol } from "../utils/time";
 
 const DEFAULT_BASE_URL = "https://api.india.delta.exchange";
@@ -80,6 +83,7 @@ export class DeltaIndiaDataClient {
   private readonly fetcher: typeof fetch;
   private readonly maxConcurrent: number;
   private inFlight = 0;
+  private pausedUntil = 0;
   private readonly waitQueue: Array<() => void> = [];
 
   constructor(baseUrl = DEFAULT_BASE_URL, fetcher: typeof fetch = fetch, maxConcurrent = DEFAULT_CONCURRENCY) {
@@ -197,7 +201,8 @@ export class DeltaIndiaDataClient {
   private async get<T>(pathAndQuery: string): Promise<T> {
     const url = `${this.baseUrl}${pathAndQuery}`;
     let lastError: Error | undefined;
-    for (let attempt = 0; attempt < 6; attempt += 1) {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      await this.waitIfPaused();
       let outcome: { ok: true; json: T } | { ok: false; status: number; retryAfterMs?: number; error: Error };
       try {
         outcome = await this.withSlot(async () => {
@@ -214,32 +219,37 @@ export class DeltaIndiaDataClient {
             return { ok: true as const, json: json as T };
           }
           const body = await response.text().catch(() => "");
-          const retryAfter = Number(response.headers.get("retry-after"));
           return {
             ok: false as const,
             status: response.status,
-            retryAfterMs: Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1_000 : undefined,
+            retryAfterMs: retryWaitMs(response, body),
             error: new Error(`Delta API ${response.status} ${response.statusText} for ${pathAndQuery}: ${body.slice(0, 500)}`),
           };
         });
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
-        if (attempt === 5) break;
-        await delay(Math.min(15_000, 500 * 2 ** attempt));
+        if (attempt === 39) break;
+        await delay(Math.min(15_000, 500 * 2 ** Math.min(attempt, 5)));
         continue;
       }
 
       if (outcome.ok) return outcome.json;
       lastError = outcome.error;
       if (outcome.status !== 429 && outcome.status < 500) break;
-      if (attempt < 5) {
-        await delay(outcome.retryAfterMs ?? Math.min(20_000, 750 * 2 ** attempt));
-      }
+      const waitMs = outcome.retryAfterMs ?? Math.min(20_000, 750 * 2 ** Math.min(attempt, 5));
+      if (outcome.status === 429) this.pausedUntil = Math.max(this.pausedUntil, Date.now() + waitMs);
+      if (attempt < 39) await delay(waitMs);
     }
     throw lastError ?? new Error(`Delta API request failed: ${pathAndQuery}`);
   }
 
+  private async waitIfPaused(): Promise<void> {
+    const waitMs = this.pausedUntil - Date.now();
+    if (waitMs > 0) await delay(waitMs);
+  }
+
   private async withSlot<T>(work: () => Promise<T>): Promise<T> {
+    await this.waitIfPaused();
     while (this.inFlight >= this.maxConcurrent) {
       await new Promise<void>((resolve) => this.waitQueue.push(resolve));
     }
@@ -446,14 +456,18 @@ export async function downloadDeltaIndiaOptionsToDirectory(
   await Promise.all(selected.map(async (instrument) => {
     const instrumentStart = Math.max(options.startAt, instrument.launchTime ?? options.startAt);
     const instrumentEnd = Math.min(options.endAt, instrument.expiryAt);
-    const [traded, marks] = await Promise.all([
-      client.getPackedCandles(instrument.symbol, instrumentStart, instrumentEnd),
-      options.includeMarkPrice
-        ? client.getPackedCandles(`MARK:${instrument.symbol}`, instrumentStart, instrumentEnd)
-        : Promise.resolve(packCandleObjects([])),
-    ]);
+    const cachedOption = await readExistingSeries(outDir, "option", instrument.symbol);
+    const cachedMark = options.includeMarkPrice ? await readExistingSeries(outDir, "mark", instrument.symbol) : packCandleObjects([]);
+    const [traded, marks] = cachedOption && cachedMark
+      ? [cachedOption, cachedMark]
+      : await Promise.all([
+        client.getPackedCandles(instrument.symbol, instrumentStart, instrumentEnd),
+        options.includeMarkPrice
+          ? client.getPackedCandles(`MARK:${instrument.symbol}`, instrumentStart, instrumentEnd)
+          : Promise.resolve(packCandleObjects([])),
+      ]);
     if (packedLength(traded)) {
-      await writePackedSeries(outDir, "option", instrument.symbol, traded);
+      if (!cachedOption) await writePackedSeries(outDir, "option", instrument.symbol, traded);
       optionSymbols.push(instrument.symbol);
       optionCandleCount += packedLength(traded);
       const missing = packedMissingMinutes(traded);
@@ -462,7 +476,7 @@ export async function downloadDeltaIndiaOptionsToDirectory(
       noDataSymbols.push(instrument.symbol);
     }
     if (packedLength(marks)) {
-      await writePackedSeries(outDir, "mark", instrument.symbol, marks);
+      if (!cachedMark || !packedLength(cachedMark)) await writePackedSeries(outDir, "mark", instrument.symbol, marks);
       markSymbols.push(instrument.symbol);
       markCandleCount += packedLength(marks);
     }
@@ -789,6 +803,35 @@ function defaultIndexSymbols(): Record<string, string> {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function retryWaitMs(response: Response, body: string): number | undefined {
+  const resetHeader = Number(response.headers.get("x-rate-limit-reset"));
+  if (Number.isFinite(resetHeader) && resetHeader > 0) return Math.min(resetHeader, 5 * 60_000);
+  try {
+    const json = JSON.parse(body) as { context?: { limit_reset_in?: unknown }; limit_reset_in?: unknown };
+    const fromBody = Number(json.context?.limit_reset_in ?? json.limit_reset_in);
+    if (Number.isFinite(fromBody) && fromBody > 0) return Math.min(fromBody, 5 * 60_000);
+  } catch {
+    // body is not JSON
+  }
+  const retryAfter = Number(response.headers.get("retry-after"));
+  if (Number.isFinite(retryAfter) && retryAfter > 0) return retryAfter * 1_000;
+  return undefined;
+}
+
+async function readExistingSeries(
+  outDir: string,
+  kind: "option" | "mark",
+  symbol: string,
+): Promise<PackedCandleSeries | undefined> {
+  const path = join(outDir, "candles", kind, parquetFileName(symbol));
+  if (!existsSync(path)) return undefined;
+  try {
+    return await readParquetSeries(path);
+  } catch {
+    return undefined;
+  }
 }
 
 function validateDownloadOptions(options: DeltaDownloadOptions): void {

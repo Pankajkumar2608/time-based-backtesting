@@ -78,6 +78,10 @@ docker compose --profile jobs run -d --name options-backfill options-backfill
 docker logs -f options-backfill
 ```
 
+A backtest stays blocked until that underlying finishes: the downloader writes `manifest.json` only after every selected contract succeeds, then uploads to R2. Partial parquet on disk is not a finished dataset.
+
+If the log stops with `429 Too Many Requests`, rebuild with the rate-limit retry, then start the same backfill again. It skips contracts already saved as parquet. Do not delete `r2-cache/BTC` first.
+
 If the log stops with `ENOSPC` or `No space left on device`, free the disk before retrying:
 
 ```bash

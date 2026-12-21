@@ -60,7 +60,6 @@ async function syncUnderlying(options: {
   await rm(tmpDir, { recursive: true, force: true });
   console.log(`[${underlying}] downloading ${new Date(fetchFrom).toISOString()} → ${new Date(endAt).toISOString()}`);
   const downloadDir = existing ? tmpDir : cacheDir;
-  if (!existing) await rm(cacheDir, { recursive: true, force: true });
   await mkdir(downloadDir, { recursive: true });
   await downloadDeltaIndiaOptionsToDirectory({
     startAt: fetchFrom,
