@@ -436,7 +436,7 @@ export async function downloadDeltaIndiaOptionsToDirectory(
   const selectedExpiries = new Set(selected.map((instrument) => instrument.expiryAt)).size;
   const listedExpiries = new Set(instruments.map((instrument) => instrument.expiryAt)).size;
   progress(
-    `Backtest chain: ${selected.length} contracts across ${selectedExpiries} expiries (ATM ±${chainSteps} listed strikes). Saving each series to disk at ${concurrency} concurrent requests…`,
+    `Backtest chain: ${selected.length} contracts across ${selectedExpiries} expiries (ATM ±${chainSteps} listed strikes). Checking saved parquet and downloading missing contracts at ${concurrency} concurrent requests…`,
   );
 
   for (const underlying of underlyings) underlyingCandles[underlying] = [];
@@ -453,7 +453,7 @@ export async function downloadDeltaIndiaOptionsToDirectory(
   }
 
   let completed = 0;
-  await Promise.all(selected.map(async (instrument) => {
+  await mapPool(selected, concurrency, async (instrument) => {
     const instrumentStart = Math.max(options.startAt, instrument.launchTime ?? options.startAt);
     const instrumentEnd = Math.min(options.endAt, instrument.expiryAt);
     const cachedOption = await readExistingSeries(outDir, "option", instrument.symbol);
@@ -484,7 +484,7 @@ export async function downloadDeltaIndiaOptionsToDirectory(
     if (completed === 1 || completed % 25 === 0 || completed === selected.length) {
       progress(`Downloaded ${completed}/${selected.length} option contracts (${optionCandleCount.toLocaleString()} bars written)…`);
     }
-  }));
+  });
 
   const notes = qualityNotes({
     rawCount: rawProducts.length,
@@ -803,6 +803,18 @@ function defaultIndexSymbols(): Record<string, string> {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function mapPool<T>(items: T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  async function worker(): Promise<void> {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      await work(items[index]!);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
 }
 
 function retryWaitMs(response: Response, body: string): number | undefined {

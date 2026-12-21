@@ -22,7 +22,7 @@ services:
       DATA_DIR: /var/data/r2-cache
     volumes:
       - options-data:/var/data
-    command: ["node", "dist/src/cli/sync-options-r2.js", "backfill", "--days", "180", "--underlyings", "BTC,ETH"]
+    command: ["node", "--max-old-space-size=3072", "dist/src/cli/sync-options-r2.js", "backfill", "--days", "180", "--underlyings", "BTC,ETH"]
 
 volumes:
   options-data:
