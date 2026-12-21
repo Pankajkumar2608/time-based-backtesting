@@ -3,14 +3,38 @@ import { loadMarketDataBook } from "../data/dataset-store";
 import { OptionsBacktester } from "../engine/options-backtester";
 import type { BacktestStrategy } from "../domain/types";
 
+function progress(stage: string, fields: Record<string, unknown> = {}): void {
+  parentPort?.postMessage({ progress: true, stage, ...fields });
+}
+
 async function main(): Promise<void> {
-  const { dir, strategy } = workerData as { dir: string; strategy: BacktestStrategy };
+  const { jobId, dir, strategy } = workerData as { jobId?: string; dir: string; strategy: BacktestStrategy };
+  const loadStarted = Date.now();
+  progress("load_start", { jobId, dir, strategy: strategy.name, startAt: strategy.startAt, endAt: strategy.endAt });
   const book = await loadMarketDataBook(dir);
+  progress("load_done", {
+    jobId,
+    ms: Date.now() - loadStarted,
+    instruments: book.dataset.instruments.length,
+    underlyings: book.allUnderlyingSymbols(),
+  });
   await book.preloadRange(strategy.startAt, strategy.endAt);
+  const runStarted = Date.now();
+  progress("engine_start", { jobId, rules: strategy.rules.length });
   const result = new OptionsBacktester().run(book, strategy);
+  progress("engine_done", {
+    jobId,
+    ms: Date.now() - runStarted,
+    trades: result.totalTrades,
+    fills: result.fills.length,
+    warnings: result.warnings.length,
+    netPnl: result.netPnl,
+  });
   parentPort?.postMessage({ ok: true, result });
 }
 
 main().catch((error: unknown) => {
-  parentPort?.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });
+  const message = error instanceof Error ? error.message : String(error);
+  progress("worker_failed", { error: message });
+  parentPort?.postMessage({ ok: false, error: message });
 });

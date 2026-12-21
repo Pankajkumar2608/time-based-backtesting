@@ -86,6 +86,7 @@ async function handleApi(req, res, url) {
     };
     jobs.set(jobId, job);
     queue.push(jobId);
+    log("queued", { jobId, userId, underlying, strategy: strategy.name, startAt: strategy.startAt, endAt: strategy.endAt, queue: queue.length });
     pump();
     return sendJson(res, 202, { job_id: jobId, status: "queued" });
   }
@@ -131,6 +132,8 @@ function pump() {
   if (!job) return pump();
   running = true;
   job.status = "running";
+  job.startedAt = Date.now();
+  log("started", { jobId, underlying: job.underlying, waitMs: job.startedAt - job.createdAt });
   runJob(job).finally(() => {
     running = false;
     pump();
@@ -142,12 +145,18 @@ async function runJob(job) {
   try {
     const dir = path.join(DATA_DIR, job.underlying);
     if (!isDatasetDirectory(dir)) {
-      const pulled = await pullUnderlyingCache(job.underlying, dir).catch(() => false);
+      log("dataset_missing", { jobId: job.jobId, dir });
+      const pullStarted = Date.now();
+      const pulled = await pullUnderlyingCache(job.underlying, dir).catch((error) => {
+        log("r2_pull_failed", { jobId: job.jobId, error: error instanceof Error ? error.message : String(error) });
+        return false;
+      });
+      log("r2_pull", { jobId: job.jobId, pulled, ms: Date.now() - pullStarted });
       if (!pulled || !isDatasetDirectory(dir)) {
         throw new Error(`${job.underlying} options history is not ready. Wait for the R2 backfill to finish, then retry.`);
       }
     }
-    const result = await runBacktestWorker(dir, job.strategy);
+    const result = await runBacktestWorker(job.jobId, dir, job.strategy);
     const resultPath = path.join(RESULTS_DIR, `${job.jobId}.json.gz`);
     await writeFile(resultPath, gzipSync(JSON.stringify(result)));
     job.status = "done";
@@ -155,22 +164,30 @@ async function runJob(job) {
     job.result = {
       ...summary(result),
       equityCurve: downsample(result.equityCurve, 400),
-      trades: result.trades.slice(0, 200),
+      trades: result.trades.slice(0, 2000),
       fills: result.fills.slice(0, 400),
       warnings: result.warnings.slice(0, 50),
       resultPath,
     };
+    log("done", {
+      jobId: job.jobId,
+      runtimeMs: job.runtimeMs,
+      trades: result.totalTrades,
+      netPnl: result.netPnl,
+      warnings: result.warnings.length,
+    });
   } catch (error) {
     job.status = "failed";
     job.error = error instanceof Error ? error.message : String(error);
     job.runtimeMs = Date.now() - started;
+    log("failed", { jobId: job.jobId, runtimeMs: job.runtimeMs, error: job.error });
   }
 }
 
-function runBacktestWorker(dir, strategy) {
+function runBacktestWorker(jobId, dir, strategy) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(path.join(ROOT, "dist/src/cli/backtest-job-worker.js"), {
-      workerData: { dir, strategy },
+      workerData: { jobId, dir, strategy },
     });
     let settled = false;
     const finish = (error, result) => {
@@ -180,6 +197,10 @@ function runBacktestWorker(dir, strategy) {
       else resolve(result);
     };
     worker.on("message", (message) => {
+      if (message?.progress) {
+        log(message.stage || "progress", { jobId, ...message, progress: undefined });
+        return;
+      }
       if (message?.ok) finish(undefined, message.result);
       else finish(new Error(message?.error || "Backtest worker failed"));
     });
@@ -188,6 +209,10 @@ function runBacktestWorker(dir, strategy) {
       if (code !== 0) finish(new Error(`Backtest worker exited ${code}`));
     });
   });
+}
+
+function log(event, fields) {
+  console.log(JSON.stringify({ ts: new Date().toISOString(), src: "options-backtest", event, ...fields }));
 }
 
 function summary(result) {
