@@ -1,4 +1,4 @@
-import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { downloadDeltaIndiaOptionsToDirectory } from "../exchange/delta-data";
 import { readManifest, writeDatasetManifest, type DatasetManifest } from "../data/dataset-store";
@@ -57,7 +57,11 @@ async function syncUnderlying(options: {
     ? Math.max(startAt, (lastCachedTimestamp(existing) ?? startAt) - 2 * 60 * 60 * 1000)
     : startAt;
   const tmpDir = `${cacheDir}.incoming`;
-  await rm(tmpDir, { recursive: true, force: true });
+  if (options.full && await promoteUnfinishedDownload(cacheDir)) {
+    console.log(`[${underlying}] found unfinished parquet in ${tmpDir}, resuming`);
+  } else if (!options.full || await hasOptionParquet(cacheDir)) {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
   console.log(`[${underlying}] downloading ${new Date(fetchFrom).toISOString()} → ${new Date(endAt).toISOString()}`);
   const downloadDir = existing ? tmpDir : cacheDir;
   await mkdir(downloadDir, { recursive: true });
@@ -93,6 +97,21 @@ async function syncUnderlying(options: {
   await rm(tmpDir, { recursive: true, force: true });
   await uploadUnderlying(underlying, cacheDir, merged.manifest);
   console.log(`[${underlying}] uploaded ${merged.manifest.optionSymbols.length} option series`);
+}
+
+export async function promoteUnfinishedDownload(cacheDir: string): Promise<boolean> {
+  const tmpDir = `${cacheDir}.incoming`;
+  if (await readManifest(cacheDir).catch(() => undefined)) return false;
+  if (await hasOptionParquet(cacheDir)) return false;
+  if (!(await hasOptionParquet(tmpDir))) return false;
+  await rm(cacheDir, { recursive: true, force: true });
+  await rename(tmpDir, cacheDir);
+  return true;
+}
+
+async function hasOptionParquet(dir: string): Promise<boolean> {
+  const names = await readdir(join(dir, "candles", "option")).catch(() => [] as string[]);
+  return names.some((name) => name.endsWith(".parquet"));
 }
 
 async function mergeManifests(
@@ -257,7 +276,9 @@ function numberArg(args: Record<string, string | boolean>, key: string, fallback
   return parsed;
 }
 
-main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.stack ?? error.message : String(error));
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.stack ?? error.message : String(error));
+    process.exitCode = 1;
+  });
+}

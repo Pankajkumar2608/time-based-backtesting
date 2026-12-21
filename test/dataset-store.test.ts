@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadMarketDataBook, writeDatasetManifest, writePackedSeries } from "../src/data/dataset-store";
 import { packCandleObjects } from "../src/data/packed-candles";
+import { promoteUnfinishedDownload } from "../src/cli/sync-options-r2";
 
 test("loading an incomplete cache directory does not throw EISDIR", async () => {
   const dir = await mkdtemp(join(tmpdir(), "tradzy-dataset-"));
@@ -12,6 +14,22 @@ test("loading an incomplete cache directory does not throw EISDIR", async () => 
   await mkdir(cache, { recursive: true });
   try {
     await assert.rejects(() => loadMarketDataBook(cache), /not ready/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("unfinished incoming parquet is promoted instead of deleted", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tradzy-promote-"));
+  const cache = join(dir, "BTC");
+  const incoming = `${cache}.incoming`;
+  try {
+    await mkdir(cache, { recursive: true });
+    await mkdir(join(incoming, "candles", "option"), { recursive: true });
+    await writeFile(join(incoming, "candles", "option", "C-BTC-100-181226.parquet"), "partial");
+    assert.equal(await promoteUnfinishedDownload(cache), true);
+    assert.equal(existsSync(join(cache, "candles", "option", "C-BTC-100-181226.parquet")), true);
+    assert.equal(existsSync(incoming), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

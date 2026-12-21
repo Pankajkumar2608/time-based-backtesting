@@ -80,15 +80,14 @@ docker logs -f options-backfill
 
 A backtest stays blocked until that underlying finishes: the downloader writes `manifest.json` only after every selected contract succeeds, then uploads to R2. Partial parquet on disk is not a finished dataset.
 
-If the log stops with `429 Too Many Requests`, rebuild with the rate-limit retry, then start the same backfill again. It skips contracts already saved as parquet. Do not delete `r2-cache/BTC` first.
+If the log stops with `429 Too Many Requests`, rebuild with the rate-limit retry, then start the same backfill again. It keeps parquet already saved in `r2-cache/BTC` or `r2-cache/BTC.incoming`. Do not delete those folders.
 
-If the log stops with `ENOSPC` or `No space left on device`, free the disk before retrying:
+If the log stops with `ENOSPC` or `No space left on device`, free Docker build cache first. Keep the parquet folders:
 
 ```bash
 df -h
 docker stop options-backfill
 docker rm options-backfill
-docker run --rm -v time-based-backtesting_options-data:/data alpine sh -c 'du -sh /data /data/r2-cache/*; rm -rf /data/r2-cache/BTC.incoming /data/r2-cache/ETH.incoming /data/r2-cache/BTC /data/r2-cache/ETH'
 docker builder prune -af
 df -h
 ```
