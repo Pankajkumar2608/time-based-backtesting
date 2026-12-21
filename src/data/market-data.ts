@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import type { Candle, MarketDataset, OptionInstrument } from "../domain/types";
 import {
   packedFileName,
@@ -11,6 +11,7 @@ import {
   packCandleObjects,
   type PackedCandleSeries,
 } from "./packed-candles";
+import { parquetFileName, readParquetSeriesSync } from "./parquet-candles";
 
 export type PriceSource = "traded" | "mark" | "underlying";
 
@@ -156,10 +157,11 @@ export class MarketDataBook {
     if (this.missing[source].has(symbol)) return undefined;
     if (!this.lazyDir) return undefined;
     try {
-      const loaded = parsePacked(JSON.parse(readFileSync(
-        join(this.lazyDir, "candles", SOURCE_DIR[source], packedFileName(symbol)),
-        "utf8",
-      )));
+      const folder = join(this.lazyDir, "candles", SOURCE_DIR[source]);
+      const parquetPath = join(folder, parquetFileName(symbol));
+      const loaded = existsSync(parquetPath)
+        ? readParquetSeriesSync(parquetPath)
+        : parsePacked(JSON.parse(readFileSync(join(folder, packedFileName(symbol)), "utf8")));
       this.validateSeries(loaded, `${source}:${symbol}`, source);
       this.remember(source, symbol, loaded);
       return loaded;

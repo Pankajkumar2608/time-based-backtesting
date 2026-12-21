@@ -18,7 +18,7 @@ for (const file of [".env", "../traddzybackend/.env"]) {
   }
 }
 
-const { OptionsBacktester, loadMarketDataBook, readManifest } = backtesterPackage;
+const { OptionsBacktester, loadMarketDataBook, readManifest, isDatasetDirectory, pullUnderlyingCache } = backtesterPackage;
 const ROOT = process.cwd();
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(ROOT, "data", "r2-cache"));
 const RESULTS_DIR = path.resolve(process.env.RESULTS_DIR || path.join(ROOT, "results"));
@@ -139,7 +139,14 @@ function pump() {
 async function runJob(job) {
   const started = Date.now();
   try {
-    const book = await loadMarketDataBook(path.join(DATA_DIR, job.underlying));
+    const dir = path.join(DATA_DIR, job.underlying);
+    if (!isDatasetDirectory(dir)) {
+      const pulled = await pullUnderlyingCache(job.underlying, dir).catch(() => false);
+      if (!pulled || !isDatasetDirectory(dir)) {
+        throw new Error(`${job.underlying} options history is not ready. Wait for the R2 backfill to finish, then retry.`);
+      }
+    }
+    const book = await loadMarketDataBook(dir);
     const result = new OptionsBacktester().run(book, job.strategy);
     const resultPath = path.join(RESULTS_DIR, `${job.jobId}.json.gz`);
     await writeFile(resultPath, gzipSync(JSON.stringify(result)));

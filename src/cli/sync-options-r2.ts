@@ -4,7 +4,8 @@ import { downloadDeltaIndiaOptionsToDirectory } from "../exchange/delta-data";
 import { readManifest, writeDatasetManifest, type DatasetManifest } from "../data/dataset-store";
 import { parquetFileName, readParquetSeries, writeParquetSeries } from "../data/parquet-candles";
 import { mergePackedSeries, trimPackedSeries } from "../data/series-merge";
-import { optionsPrefix, r2Delete, r2GetToFile, r2List, r2PutBytes, r2PutFile } from "../data/r2";
+import { optionsPrefix, r2Delete, r2List, r2PutBytes, r2PutFile } from "../data/r2";
+import { pullUnderlyingCache } from "../data/r2-dataset";
 import type { OptionInstrument } from "../domain/types";
 import type { PackedCandleSeries } from "../data/packed-candles";
 
@@ -23,7 +24,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "pull") {
-    for (const underlying of underlyings) await pullUnderlying(underlying, join(cacheRoot, underlying));
+    for (const underlying of underlyings) await pullUnderlyingCache(underlying, join(cacheRoot, underlying));
     return;
   }
   if (command !== "sync" && command !== "backfill") throw new Error("Usage: sync-options-r2 [backfill|sync|pull|measure]");
@@ -50,7 +51,7 @@ async function syncUnderlying(options: {
 }): Promise<void> {
   const { underlying, startAt, endAt, cacheDir } = options;
   await mkdir(cacheDir, { recursive: true });
-  const pulled = options.full ? false : await pullUnderlying(underlying, cacheDir);
+  const pulled = options.full ? false : await pullUnderlyingCache(underlying, cacheDir);
   const existing = pulled ? await readManifest(cacheDir).catch(() => undefined) : undefined;
   const fetchFrom = existing
     ? Math.max(startAt, (lastCachedTimestamp(existing) ?? startAt) - 2 * 60 * 60 * 1000)
@@ -58,6 +59,9 @@ async function syncUnderlying(options: {
   const tmpDir = `${cacheDir}.incoming`;
   await rm(tmpDir, { recursive: true, force: true });
   console.log(`[${underlying}] downloading ${new Date(fetchFrom).toISOString()} → ${new Date(endAt).toISOString()}`);
+  const downloadDir = existing ? tmpDir : cacheDir;
+  if (!existing) await rm(cacheDir, { recursive: true, force: true });
+  await mkdir(downloadDir, { recursive: true });
   await downloadDeltaIndiaOptionsToDirectory({
     startAt: fetchFrom,
     endAt,
@@ -68,13 +72,17 @@ async function syncUnderlying(options: {
     chainSteps: 6,
     maxSymbols: 0,
     concurrency: 8,
-    outDir: tmpDir,
+    outDir: downloadDir,
     onProgress: (message) => console.log(`[${underlying}] ${message}`),
   });
+  if (!existing) {
+    const manifest = await readManifest(cacheDir);
+    await uploadUnderlying(underlying, cacheDir, manifest);
+    console.log(`[${underlying}] uploaded ${manifest.optionSymbols.length} option series`);
+    return;
+  }
   const incoming = await readManifest(tmpDir);
-  const merged = existing
-    ? await mergeManifests(cacheDir, tmpDir, existing, incoming, startAt, endAt)
-    : await trimDataset(tmpDir, incoming, startAt, endAt);
+  const merged = await mergeManifests(cacheDir, tmpDir, existing, incoming, startAt, endAt);
   await rm(cacheDir, { recursive: true, force: true });
   await mkdir(cacheDir, { recursive: true });
   await writeDatasetManifest(cacheDir, merged.manifest);
@@ -115,25 +123,6 @@ async function mergeManifests(
     markCandleCount: countBars(series.mark),
   };
   return { manifest, series };
-}
-
-async function trimDataset(dir: string, manifest: DatasetManifest, startAt: number, endAt: number) {
-  const series = {
-    underlying: await mergeKind(dir, dir, "underlying", manifest.underlyingSymbols, startAt, endAt),
-    option: await mergeKind(dir, dir, "option", manifest.optionSymbols, startAt, endAt),
-    mark: await mergeKind(dir, dir, "mark", manifest.markSymbols, startAt, endAt),
-  };
-  return {
-    manifest: {
-      ...manifest,
-      range: { startAt, endAt },
-      instruments: manifest.instruments.filter((item) => item.expiryAt >= startAt),
-      underlyingCandleCount: countBars(series.underlying),
-      optionCandleCount: countBars(series.option),
-      markCandleCount: countBars(series.mark),
-    },
-    series,
-  };
 }
 
 async function mergeKind(
@@ -194,21 +183,6 @@ async function uploadUnderlying(underlying: string, cacheDir: string, manifest: 
   for (const object of await r2List(`${prefix}/`)) {
     if (!keep.has(object.key)) await r2Delete(object.key);
   }
-}
-
-async function pullUnderlying(underlying: string, cacheDir: string): Promise<boolean> {
-  const prefix = optionsPrefix(underlying);
-  const objects = await r2List(`${prefix}/`);
-  if (!objects.length) return false;
-  await mkdir(cacheDir, { recursive: true });
-  for (const object of objects) {
-    const relative = object.key.slice(prefix.length + 1);
-    const dest = relative === "manifest.json"
-      ? join(cacheDir, "manifest.json")
-      : join(cacheDir, "candles", relative);
-    await r2GetToFile(object.key, dest);
-  }
-  return true;
 }
 
 async function measure(underlyings: string[]): Promise<void> {

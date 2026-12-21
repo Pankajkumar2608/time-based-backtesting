@@ -1,9 +1,9 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { mkdir, readFile, readdir, stat as statAsync, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat as statAsync, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { MarketDataset, OptionInstrument } from "../domain/types";
 import { MarketDataBook } from "./market-data";
-import { packedFileName, parsePacked, serializePacked, type PackedCandleSeries } from "./packed-candles";
+import { packedFileName, parsePacked, type PackedCandleSeries } from "./packed-candles";
 import { parquetFileName, readParquetSeries, writeParquetSeries } from "./parquet-candles";
 
 export type CandleKind = "underlying" | "option" | "mark";
@@ -55,25 +55,23 @@ export async function ensureEngineCache(path: string): Promise<void> {
     const folder = join(path, "candles", kind);
     if (!existsSync(folder)) continue;
     for (const name of await readdir(folder)) {
-      if (!name.endsWith(".parquet")) continue;
-      const parquetPath = join(folder, name);
-      const jsonPath = join(folder, name.replace(/\.parquet$/, ".json"));
-      const parquetStat = statSync(parquetPath);
-      const jsonStat = existsSync(jsonPath) ? statSync(jsonPath) : undefined;
-      if (jsonStat && jsonStat.mtimeMs >= parquetStat.mtimeMs) continue;
-      const series = await readParquetSeries(parquetPath);
-      await writeFile(jsonPath, serializePacked(series), "utf8");
+      if (!name.endsWith(".json")) continue;
+      const parquetPath = join(folder, name.replace(/\.json$/, ".parquet"));
+      if (existsSync(parquetPath)) await unlink(join(folder, name));
     }
   }
 }
 
 export async function loadMarketDataBook(path: string): Promise<MarketDataBook> {
-  if (isDatasetDirectory(path)) {
+  if (existsSync(path) && statSync(path).isDirectory()) {
+    if (!isDatasetDirectory(path)) {
+      throw new Error(`Options history is not ready at ${path}. Wait for the R2 backfill to finish, then retry.`);
+    }
     await ensureEngineCache(path);
     const manifest = JSON.parse(readFileSync(join(path, "manifest.json"), "utf8")) as DatasetManifest;
     const underlying: Record<string, PackedCandleSeries> = {};
     for (const symbol of manifest.underlyingSymbols) {
-      underlying[symbol] = readPackedFile(join(path, "candles", "underlying", packedFileName(symbol)));
+      underlying[symbol] = await readSeriesFile(join(path, "candles", "underlying"), symbol);
     }
     const dataset: MarketDataset = {
       source: manifest.source,
@@ -104,6 +102,9 @@ export async function readSeriesFile(dir: string, symbol: string): Promise<Packe
 }
 
 export function readPackedFile(path: string): PackedCandleSeries {
+  if (!existsSync(path) || !statSync(path).isFile()) {
+    throw new Error(`Missing candle file: ${path}`);
+  }
   return parsePacked(JSON.parse(readFileSync(path, "utf8")));
 }
 

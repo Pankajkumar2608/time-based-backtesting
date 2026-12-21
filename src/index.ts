@@ -6,6 +6,7 @@ export * from "./data/dataset-store";
 export * from "./data/packed-candles";
 export * from "./data/parquet-candles";
 export * from "./data/series-merge";
+export * from "./data/r2-dataset";
 export * from "./engine/options-backtester";
 export * from "./report/analytics";
 export * from "./utils/time";

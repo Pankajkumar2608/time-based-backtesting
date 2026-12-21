@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
 import { packCandleObjects, type PackedCandleSeries } from "./packed-candles";
 
 type ColumnData = { name: string; data: Array<number | bigint>; type: "INT64" | "DOUBLE" };
@@ -41,6 +42,31 @@ export async function writeParquetSeries(path: string, series: PackedCandleSerie
   if (series.v) columnData.push({ name: "volume", data: Array.from(series.v), type: "DOUBLE" });
   const buffer = parquetWriteBuffer({ columnData, codec: "SNAPPY" });
   await writeFile(path, Buffer.from(buffer));
+}
+
+let parquetWorker: Worker | undefined;
+
+function worker(): Worker {
+  if (!parquetWorker) {
+    parquetWorker = new Worker(join(__dirname, "parquet-read-worker.js"));
+    parquetWorker.unref();
+  }
+  return parquetWorker;
+}
+
+export function readParquetSeriesSync(path: string): PackedCandleSeries {
+  const sab = new SharedArrayBuffer(4);
+  const lock = new Int32Array(sab);
+  const { port1, port2 } = new MessageChannel();
+  worker().postMessage({ path, sab, port: port2 }, [port2]);
+  Atomics.wait(lock, 0, 0);
+  const received = receiveMessageOnPort(port1);
+  port1.close();
+  if (!received) throw new Error(`Parquet read returned no data: ${path}`);
+  const msg = received.message as { error?: string; series?: PackedCandleSeries };
+  if (msg.error) throw new Error(msg.error);
+  if (!msg.series) throw new Error(`Parquet read returned no series: ${path}`);
+  return msg.series;
 }
 
 export async function readParquetSeries(path: string): Promise<PackedCandleSeries> {

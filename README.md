@@ -2,7 +2,7 @@
 
 ## Server setup (end to end)
 
-Use a 4 GB RAM machine with at least 50 GB free disk. Ubuntu 22.04+. Open ports 80 and 443. Keep 3010 on localhost behind Nginx. The Next.js app must call this service over HTTPS in production.
+Use a 4 GB RAM machine with at least 100 GB disk. Ubuntu 22.04+. Open ports 80 and 443. Keep 3010 on localhost behind Nginx. The Next.js app must call this service over HTTPS in production.
 
 Repo: `https://github.com/Pankajkumar2608/time-based-backtesting.git`
 
@@ -77,6 +77,19 @@ cd /opt/options-backtester
 docker compose --profile jobs run -d --name options-backfill options-backfill
 docker logs -f options-backfill
 ```
+
+If the log stops with `ENOSPC` or `No space left on device`, free the disk before retrying:
+
+```bash
+df -h
+docker stop options-backfill
+docker rm options-backfill
+docker run --rm -v time-based-backtesting_options-data:/data alpine sh -c 'du -sh /data /data/r2-cache/*; rm -rf /data/r2-cache/BTC.incoming /data/r2-cache/ETH.incoming /data/r2-cache/BTC /data/r2-cache/ETH'
+docker builder prune -af
+df -h
+```
+
+If the root volume is under 100 GB, enlarge the EBS volume in AWS, then grow the filesystem (`growpart` + `resize2fs` or `xfs_growfs`). After `git pull` and `docker compose up -d --build`, start the backfill again.
 
 When it finishes, the log prints object counts and size. Confirm:
 
