@@ -163,6 +163,8 @@ async function runJob(job) {
     job.runtimeMs = Date.now() - started;
     job.result = {
       ...summary(result),
+      ...tradeStats(result.trades),
+      strategy: job.strategy,
       equityCurve: downsample(result.equityCurve, 400),
       trades: result.trades.slice(0, 2000),
       fills: result.fills.slice(0, 400),
@@ -229,6 +231,48 @@ function summary(result) {
     totalTrades: result.totalTrades,
     totalFees: result.totalFees,
     assumptions: result.assumptions,
+  };
+}
+
+function tradeStats(trades) {
+  let winSum = 0;
+  let lossSum = 0;
+  let wins = 0;
+  let losses = 0;
+  let maxProfit = 0;
+  let maxLoss = 0;
+  let winStreak = 0;
+  let lossStreak = 0;
+  let currentWin = 0;
+  let currentLoss = 0;
+  for (const trade of trades || []) {
+    const pnl = Number(trade.netPnl) || 0;
+    if (pnl > 0) {
+      wins += 1;
+      winSum += pnl;
+      maxProfit = Math.max(maxProfit, pnl);
+      currentWin += 1;
+      currentLoss = 0;
+      winStreak = Math.max(winStreak, currentWin);
+    } else if (pnl < 0) {
+      losses += 1;
+      lossSum += pnl;
+      maxLoss = Math.min(maxLoss, pnl);
+      currentLoss += 1;
+      currentWin = 0;
+      lossStreak = Math.max(lossStreak, currentLoss);
+    } else {
+      currentWin = 0;
+      currentLoss = 0;
+    }
+  }
+  return {
+    avgWinningTrade: wins ? winSum / wins : 0,
+    avgLosingTrade: losses ? lossSum / losses : 0,
+    maxProfit,
+    maxLoss,
+    winningStreak: winStreak,
+    losingStreak: lossStreak,
   };
 }
 
