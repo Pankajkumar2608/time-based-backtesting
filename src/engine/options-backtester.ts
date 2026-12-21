@@ -83,6 +83,9 @@ interface SimulationState {
 }
 
 export class OptionsBacktester {
+  private quotedCache = new Map<string, OptionInstrument[]>();
+  private quotedCacheTimestamp = Number.NaN;
+
   run(dataset: MarketDataset | MarketDataBook, strategy: BacktestStrategy): BacktestResult {
     validateStrategy(strategy);
     const market = dataset instanceof MarketDataBook ? dataset : new MarketDataBook(dataset);
@@ -558,7 +561,14 @@ export class OptionsBacktester {
     strategy: BacktestStrategy,
   ): OptionInstrument[] {
     const allowMarkFallback = strategy.execution?.missingOptionCandle === "carry_last_mark_and_warn";
-    return market.instruments(leg.selector.underlying)
+    if (timestamp !== this.quotedCacheTimestamp) {
+      this.quotedCache.clear();
+      this.quotedCacheTimestamp = timestamp;
+    }
+    const cacheKey = `${leg.selector.underlying}\0${leg.selector.right}\0${allowMarkFallback ? 1 : 0}`;
+    const cached = this.quotedCache.get(cacheKey);
+    if (cached) return cached;
+    const quoted = market.instruments(leg.selector.underlying)
       .filter((instrument) =>
         instrument.right === leg.selector.right
         && instrument.expiryAt > timestamp
@@ -571,6 +581,8 @@ export class OptionsBacktester {
           || market.candleAtOrBefore("mark", instrument.symbol, timestamp) !== undefined
         )),
       );
+    this.quotedCache.set(cacheKey, quoted);
+    return quoted;
   }
 
   private pickExpiry(

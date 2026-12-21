@@ -6,6 +6,7 @@ import type { BacktestStrategy } from "../domain/types";
 async function main(): Promise<void> {
   const { dir, strategy } = workerData as { dir: string; strategy: BacktestStrategy };
   const book = await loadMarketDataBook(dir);
+  await book.preloadRange(strategy.startAt, strategy.endAt);
   const result = new OptionsBacktester().run(book, strategy);
   parentPort?.postMessage({ ok: true, result });
 }

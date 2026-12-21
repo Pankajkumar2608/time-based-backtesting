@@ -67,6 +67,7 @@ test("engine reads parquet without writing a JSON copy", async () => {
       underlyingCandleCount: 1,
     });
     const book = await loadMarketDataBook(dir);
+    await book.preloadRange(from, from);
     assert.equal(book.candle("traded", "C-BTC-100-181226", from)?.close, 100);
     assert.equal(book.candle("mark", "C-BTC-100-181226", from)?.close, 100);
     assert.equal(book.candle("underlying", "BTC", from)?.close, 100);

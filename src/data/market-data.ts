@@ -11,7 +11,7 @@ import {
   packCandleObjects,
   type PackedCandleSeries,
 } from "./packed-candles";
-import { parquetFileName, readParquetSeriesSync } from "./parquet-candles";
+import { parquetFileName, readParquetSeries, readParquetSeriesSync } from "./parquet-candles";
 
 export type PriceSource = "traded" | "mark" | "underlying";
 
@@ -33,14 +33,14 @@ export class MarketDataBook {
   private readonly packed: Record<PriceSource, Map<string, PackedCandleSeries>>;
   private readonly missing: Record<PriceSource, Set<string>>;
   private readonly lazyDir?: string;
-  private readonly cacheLimit: number;
+  private cacheLimit: number;
   private readonly sortedUnderlyingTimestamps: Map<string, Float64Array>;
 
   constructor(dataset: MarketDataset, options: MarketDataBookOptions = {}) {
     if (dataset.resolution !== "1m") throw new Error("Options backtests require 1-minute data");
     this.dataset = dataset;
     this.lazyDir = options.lazyDir;
-    this.cacheLimit = Math.max(32, Number(process.env.OPTIONS_SERIES_CACHE || 128));
+    this.cacheLimit = Math.max(32, Number(process.env.OPTIONS_SERIES_CACHE || 1024));
     this.instrumentsBySymbol = new Map();
     this.instrumentsByUnderlying = new Map();
     this.missing = { traded: new Set(), mark: new Set(), underlying: new Set() };
@@ -101,6 +101,26 @@ export class MarketDataBook {
     }
   }
 
+  async preloadRange(startAt: number, endAt: number): Promise<void> {
+    if (!this.lazyDir) return;
+    const symbols = [...new Set(this.dataset.instruments
+      .filter((item) => item.expiryAt >= startAt && (item.launchTime ?? 0) <= endAt)
+      .map((item) => item.symbol))];
+    this.cacheLimit = Math.max(this.cacheLimit, symbols.length + 8);
+    const jobs: Array<{ source: PriceSource; symbol: string }> = [];
+    for (const symbol of symbols) {
+      jobs.push({ source: "traded", symbol });
+      if (this.dataset.markCandles) jobs.push({ source: "mark", symbol });
+    }
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(8, jobs.length) }, async () => {
+      while (next < jobs.length) {
+        const job = jobs[next++]!;
+        await this.loadSeriesAsync(job.source, job.symbol);
+      }
+    }));
+  }
+
   instrument(symbol: string): OptionInstrument | undefined {
     return this.instrumentsBySymbol.get(symbol);
   }
@@ -146,6 +166,21 @@ export class MarketDataBook {
   seriesLength(source: PriceSource, symbol: string): number {
     const series = this.series(source, symbol);
     return series ? packedLength(series) : 0;
+  }
+
+  private async loadSeriesAsync(source: PriceSource, symbol: string): Promise<void> {
+    if (this.packed[source].has(symbol) || this.missing[source].has(symbol) || !this.lazyDir) return;
+    try {
+      const folder = join(this.lazyDir, "candles", SOURCE_DIR[source]);
+      const parquetPath = join(folder, parquetFileName(symbol));
+      const loaded = existsSync(parquetPath)
+        ? await readParquetSeries(parquetPath)
+        : parsePacked(JSON.parse(readFileSync(join(folder, packedFileName(symbol)), "utf8")));
+      this.validateSeries(loaded, `${source}:${symbol}`, source);
+      this.remember(source, symbol, loaded);
+    } catch {
+      this.missing[source].add(symbol);
+    }
   }
 
   private series(source: PriceSource, symbol: string): PackedCandleSeries | undefined {

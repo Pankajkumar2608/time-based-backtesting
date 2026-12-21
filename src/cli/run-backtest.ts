@@ -16,6 +16,7 @@ async function main(): Promise<void> {
     strategy.startAt = dataset.range.startAt;
     strategy.endAt = dataset.range.endAt;
   }
+  await book.preloadRange(strategy.startAt, strategy.endAt);
   const result = new OptionsBacktester().run(book, strategy);
   await mkdir(dirname(outPath), { recursive: true });
   await writeFile(outPath, JSON.stringify(result, null, 2), "utf8");
