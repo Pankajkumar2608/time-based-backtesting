@@ -4,6 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { readFileSync } from "node:fs";
+import { Worker } from "node:worker_threads";
 import backtesterPackage from "./dist/src/index.js";
 
 for (const file of [".env", "../traddzybackend/.env"]) {
@@ -18,7 +19,7 @@ for (const file of [".env", "../traddzybackend/.env"]) {
   }
 }
 
-const { OptionsBacktester, loadMarketDataBook, readManifest, isDatasetDirectory, pullUnderlyingCache } = backtesterPackage;
+const { readManifest, isDatasetDirectory, pullUnderlyingCache } = backtesterPackage;
 const ROOT = process.cwd();
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(ROOT, "data", "r2-cache"));
 const RESULTS_DIR = path.resolve(process.env.RESULTS_DIR || path.join(ROOT, "results"));
@@ -146,8 +147,7 @@ async function runJob(job) {
         throw new Error(`${job.underlying} options history is not ready. Wait for the R2 backfill to finish, then retry.`);
       }
     }
-    const book = await loadMarketDataBook(dir);
-    const result = new OptionsBacktester().run(book, job.strategy);
+    const result = await runBacktestWorker(dir, job.strategy);
     const resultPath = path.join(RESULTS_DIR, `${job.jobId}.json.gz`);
     await writeFile(resultPath, gzipSync(JSON.stringify(result)));
     job.status = "done";
@@ -165,6 +165,29 @@ async function runJob(job) {
     job.error = error instanceof Error ? error.message : String(error);
     job.runtimeMs = Date.now() - started;
   }
+}
+
+function runBacktestWorker(dir, strategy) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(path.join(ROOT, "dist/src/cli/backtest-job-worker.js"), {
+      workerData: { dir, strategy },
+    });
+    let settled = false;
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      if (error) reject(error);
+      else resolve(result);
+    };
+    worker.on("message", (message) => {
+      if (message?.ok) finish(undefined, message.result);
+      else finish(new Error(message?.error || "Backtest worker failed"));
+    });
+    worker.on("error", (error) => finish(error));
+    worker.on("exit", (code) => {
+      if (code !== 0) finish(new Error(`Backtest worker exited ${code}`));
+    });
+  });
 }
 
 function summary(result) {

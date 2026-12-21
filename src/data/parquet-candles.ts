@@ -49,6 +49,9 @@ let parquetWorker: Worker | undefined;
 function worker(): Worker {
   if (!parquetWorker) {
     parquetWorker = new Worker(join(__dirname, "parquet-read-worker.js"));
+    parquetWorker.on("error", () => {
+      parquetWorker = undefined;
+    });
     parquetWorker.unref();
   }
   return parquetWorker;
@@ -59,7 +62,11 @@ export function readParquetSeriesSync(path: string): PackedCandleSeries {
   const lock = new Int32Array(sab);
   const { port1, port2 } = new MessageChannel();
   worker().postMessage({ path, sab, port: port2 }, [port2]);
-  Atomics.wait(lock, 0, 0);
+  const wait = Atomics.wait(lock, 0, 0, 60_000);
+  if (wait === "timed-out") {
+    port1.close();
+    throw new Error(`Parquet read timed out: ${path}`);
+  }
   const received = receiveMessageOnPort(port1);
   port1.close();
   if (!received) throw new Error(`Parquet read returned no data: ${path}`);
