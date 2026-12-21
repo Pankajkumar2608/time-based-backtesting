@@ -864,3 +864,52 @@ test("carry_last_mark_and_warn falls back to mark candle when traded entry candl
   assert.equal(result.trades.length, 2);
   assert.ok(result.warnings.some((w) => w.code === "MARK_FALLBACK_ENTRY" && w.symbol === longCall.symbol));
 });
+
+test("nearest expiry selection does not need a later expiry's candles", () => {
+  const nearExpiry = zonedDateTimeToEpoch("2026-12-16", "17:30", TZ);
+  const farExpiry = zonedDateTimeToEpoch("2026-12-18", "17:30", TZ);
+  const near = instrument("C-BTC-100-161226", "call", 100, nearExpiry);
+  const far = instrument("C-BTC-100-181226", "call", 100, farExpiry);
+  const dataset = baseDataset({
+    [near.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 10)),
+  }, [near, far]);
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "near", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills[0]?.symbol, near.symbol);
+});
+
+test("idle minutes between daily time rules still allow the next day's entry", () => {
+  const day2 = t0 + 24 * 60 * 60_000;
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  const minutes = 24 * 60 + 6;
+  const bars = Array.from({ length: minutes }, (_, i) => candle(t0 + i * 60_000, 10));
+  const dataset = baseDataset({ [call.symbol]: bars }, [call], minutes);
+  const strategy = baseStrategy(t0, t0 + (minutes - 1) * 60_000);
+  strategy.rules = [
+    {
+      id: "entry",
+      trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "daily" },
+      actions: [{ type: "open_position", groupId: "daily", legs: [{
+        id: "call", side: "buy", contracts: 1,
+        selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+      }] }],
+    },
+    {
+      id: "exit",
+      trigger: { type: "time", at: "09:05", timezone: TZ, frequency: "daily" },
+      actions: [{ type: "close_position", groupId: "daily" }],
+    },
+  ];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills.filter((fill) => fill.action === "open").length, 2);
+  assert.equal(result.fills.filter((fill) => fill.timestamp === day2 && fill.action === "open").length, 1);
+  assert.equal(result.totalTrades, 2);
+});

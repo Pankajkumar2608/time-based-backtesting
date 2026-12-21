@@ -131,7 +131,21 @@ export class OptionsBacktester {
       });
     }
 
+    const timeRules = strategy.rules
+      .filter((rule) => rule.trigger.type === "time")
+      .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+    const canSkipIdle = timeRules.length > 0 && !strategy.rules.some((rule) => rule.trigger.type === "bar_close");
+    const fireTimes = canSkipIdle ? scheduledFireTimes(timeline, timeRules) : undefined;
+
     for (const timestamp of timeline) {
+      if (
+        fireTimes
+        && state.positions.length === 0
+        && state.pending.length === 0
+        && !fireTimes.has(timestamp)
+      ) {
+        continue;
+      }
       state.now = timestamp;
       const currentUnderlyingCandles = new Map<string, Candle>();
       for (const symbol of market.allUnderlyingSymbols()) {
@@ -485,13 +499,17 @@ export class OptionsBacktester {
     const { selector } = leg;
     const expirySelector = selector.expiry;
     const allowMarkFallback = strategy.execution?.missingOptionCandle === "carry_last_mark_and_warn";
-    const candidates = this.quotedCandidates(leg, timestamp, market, strategy);
-    const expiryGroups = [...new Set(candidates.map((instrument) => instrument.expiryAt))].sort((a, b) => a - b);
     const expiryAt = lockedExpiryAt !== undefined
-      ? (expiryGroups.includes(lockedExpiryAt) ? lockedExpiryAt : undefined)
-      : this.pickExpiry(expirySelector, expiryGroups, timestamp, strategy);
+      ? lockedExpiryAt
+      : this.pickExpiry(
+        expirySelector,
+        this.quotedExpiries(leg, timestamp, market, strategy),
+        timestamp,
+        strategy,
+      );
     if (expiryAt === undefined) return undefined;
-    const expiryCandidates = candidates.filter((instrument) => instrument.expiryAt === expiryAt);
+    const expiryCandidates = this.quotedCandidates(leg, timestamp, market, strategy, expiryAt);
+    if (!expiryCandidates.length) return undefined;
     const strikeSelector = selector.strike;
     if (strikeSelector.kind === "premium") {
       const targetPremium = strikeSelector.target;
@@ -551,7 +569,7 @@ export class OptionsBacktester {
         break;
     }
     if (strike === undefined) return undefined;
-    return candidates.find((instrument) => instrument.expiryAt === expiryAt && instrument.strike === strike);
+    return expiryCandidates.find((instrument) => instrument.strike === strike);
   }
 
   private quotedCandidates(
@@ -559,30 +577,59 @@ export class OptionsBacktester {
     timestamp: number,
     market: MarketDataBook,
     strategy: BacktestStrategy,
+    expiryAt?: number,
   ): OptionInstrument[] {
     const allowMarkFallback = strategy.execution?.missingOptionCandle === "carry_last_mark_and_warn";
     if (timestamp !== this.quotedCacheTimestamp) {
       this.quotedCache.clear();
       this.quotedCacheTimestamp = timestamp;
     }
-    const cacheKey = `${leg.selector.underlying}\0${leg.selector.right}\0${allowMarkFallback ? 1 : 0}`;
+    const cacheKey = `${leg.selector.underlying}\0${leg.selector.right}\0${allowMarkFallback ? 1 : 0}\0${expiryAt ?? "*"}`;
     const cached = this.quotedCache.get(cacheKey);
     if (cached) return cached;
-    const quoted = market.instruments(leg.selector.underlying)
+    const quoted = market.instrumentsFor(leg.selector.underlying, leg.selector.right)
       .filter((instrument) =>
-        instrument.right === leg.selector.right
-        && instrument.expiryAt > timestamp
+        instrument.expiryAt > timestamp
         && (instrument.launchTime ?? 0) <= timestamp
+        && (expiryAt === undefined || instrument.expiryAt === expiryAt)
       )
-      .filter((instrument) =>
-        market.candle("traded", instrument.symbol, timestamp) !== undefined
-        || (allowMarkFallback && (
-          market.candle("mark", instrument.symbol, timestamp) !== undefined
-          || market.candleAtOrBefore("mark", instrument.symbol, timestamp) !== undefined
-        )),
-      );
+      .filter((instrument) => this.isQuoted(instrument, timestamp, market, allowMarkFallback));
     this.quotedCache.set(cacheKey, quoted);
     return quoted;
+  }
+
+  private quotedExpiries(
+    leg: OptionLegDefinition,
+    timestamp: number,
+    market: MarketDataBook,
+    strategy: BacktestStrategy,
+  ): number[] {
+    const expiries: number[] = [];
+    for (const expiryAt of this.liveExpiries(leg, timestamp, market)) {
+      if (this.quotedCandidates(leg, timestamp, market, strategy, expiryAt).length) expiries.push(expiryAt);
+    }
+    return expiries;
+  }
+
+  private liveExpiries(leg: OptionLegDefinition, timestamp: number, market: MarketDataBook): number[] {
+    const expiries: number[] = [];
+    for (const instrument of market.instrumentsFor(leg.selector.underlying, leg.selector.right)) {
+      if (instrument.expiryAt <= timestamp || (instrument.launchTime ?? 0) > timestamp) continue;
+      if (expiries[expiries.length - 1] !== instrument.expiryAt) expiries.push(instrument.expiryAt);
+    }
+    return expiries;
+  }
+
+  private isQuoted(
+    instrument: OptionInstrument,
+    timestamp: number,
+    market: MarketDataBook,
+    allowMarkFallback: boolean,
+  ): boolean {
+    if (market.hasCandle("traded", instrument.symbol, timestamp)) return true;
+    if (!allowMarkFallback) return false;
+    return market.hasCandle("mark", instrument.symbol, timestamp)
+      || market.candleAtOrBefore("mark", instrument.symbol, timestamp) !== undefined;
   }
 
   private pickExpiry(
@@ -608,9 +655,8 @@ export class OptionsBacktester {
     market: MarketDataBook,
     strategy: BacktestStrategy,
   ): number[] {
-    const groups = [...new Set(this.quotedCandidates(leg, timestamp, market, strategy).map((item) => item.expiryAt))]
-      .sort((a, b) => a - b);
-    return groups.filter((expiryAt) => this.selectInstrument(leg, timestamp, spot, market, strategy, expiryAt) !== undefined);
+    return this.liveExpiries(leg, timestamp, market)
+      .filter((expiryAt) => this.selectInstrument(leg, timestamp, spot, market, strategy, expiryAt) !== undefined);
   }
 
   private commonPackageExpiry(
@@ -620,14 +666,21 @@ export class OptionsBacktester {
     market: MarketDataBook,
     strategy: BacktestStrategy,
   ): number | undefined {
-    const lists = legs.map((leg, index) => this.matchingExpiries(leg, timestamp, spots[index]!, market, strategy));
-    if (lists.some((list) => list.length === 0)) return undefined;
-    let common = lists[0] ?? [];
-    for (const list of lists.slice(1)) {
-      const allowed = new Set(list);
-      common = common.filter((expiry) => allowed.has(expiry));
+    const liveByLeg = legs.map((leg) => new Set(this.liveExpiries(leg, timestamp, market)));
+    const live = [...(liveByLeg[0] ?? [])].filter((expiryAt) => liveByLeg.every((set) => set.has(expiryAt)));
+    const matching: number[] = [];
+    const selector = legs[0]!.selector.expiry;
+    for (const expiryAt of live) {
+      if (!legs.every((leg, index) => this.selectInstrument(leg, timestamp, spots[index]!, market, strategy, expiryAt) !== undefined)) {
+        continue;
+      }
+      matching.push(expiryAt);
+      if (selector.kind === "nearest") return expiryAt;
+      if (selector.kind === "second_nearest" && matching.length === 2) return expiryAt;
+      if (selector.kind === "exact" && localClockParts(expiryAt, strategy.timezone).date === selector.date) return expiryAt;
+      if (selector.kind === "at_least_days" && expiryAt >= timestamp + selector.days * 86_400_000) return expiryAt;
     }
-    return this.pickExpiry(legs[0]!.selector.expiry, common, timestamp, strategy);
+    return this.pickExpiry(selector, matching, timestamp, strategy);
   }
 
   private describeSelectorMiss(
@@ -1299,6 +1352,22 @@ export class OptionsBacktester {
 }
 
 
+function scheduledFireTimes(timeline: number[], rules: StrategyRule[]): Set<number> {
+  const fireTimes = new Set<number>();
+  for (const timestamp of timeline) {
+    for (const rule of rules) {
+      const trigger = rule.trigger as Extract<RuleTrigger, { type: "time" }>;
+      const local = localClockParts(timestamp, trigger.timezone);
+      const [hour, minute] = trigger.at.split(":").map(Number);
+      if (local.hour !== hour || local.minute !== minute) continue;
+      if (trigger.frequency === "weekdays" && !(trigger.weekdays ?? [1, 2, 3, 4, 5]).includes(local.weekday)) continue;
+      fireTimes.add(timestamp);
+      break;
+    }
+  }
+  return fireTimes;
+}
+
 function collectActionUnderlyings(actions: StrategyAction[]): string[] {
   const symbols: string[] = [];
   for (const action of actions) {
@@ -1530,10 +1599,10 @@ function resolveAtmStraddlePremium(
     : spotCandle?.close;
   if (!spot || !Number.isFinite(spot)) return undefined;
 
-  const candidates = context.market.instruments(underlying).filter((instrument) => instrument.expiryAt > context.timestamp);
-  const expiries = [...new Set(candidates.map((instrument) => instrument.expiryAt))].sort((a, b) => a - b);
+  const listed = context.market.instruments(underlying).filter((instrument) => instrument.expiryAt > context.timestamp);
+  const expiries = [...new Set(listed.map((instrument) => instrument.expiryAt))].sort((a, b) => a - b);
   for (const expiryAt of expiries) {
-    const expiryCandidates = candidates.filter((instrument) => instrument.expiryAt === expiryAt);
+    const expiryCandidates = listed.filter((instrument) => instrument.expiryAt === expiryAt);
     const calls = new Map(expiryCandidates.filter((item) => item.right === "call").map((item) => [item.strike, item]));
     const puts = new Map(expiryCandidates.filter((item) => item.right === "put").map((item) => [item.strike, item]));
     const commonStrikes = [...calls.keys()].filter((strike) => puts.has(strike));

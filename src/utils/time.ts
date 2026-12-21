@@ -15,8 +15,12 @@ const weekdayNumber: Record<string, number> = {
   Sun: 7,
 };
 
-export function localClockParts(timestamp: number, timezone: string): LocalClockParts {
-  const parts = new Intl.DateTimeFormat("en-GB", {
+const clockFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function clockFormatter(timezone: string): Intl.DateTimeFormat {
+  const cached = clockFormatters.get(timezone);
+  if (cached) return cached;
+  const created = new Intl.DateTimeFormat("en-GB", {
     timeZone: timezone,
     year: "numeric",
     month: "2-digit",
@@ -25,7 +29,13 @@ export function localClockParts(timestamp: number, timezone: string): LocalClock
     minute: "2-digit",
     weekday: "short",
     hourCycle: "h23",
-  }).formatToParts(new Date(timestamp));
+  });
+  clockFormatters.set(timezone, created);
+  return created;
+}
+
+export function localClockParts(timestamp: number, timezone: string): LocalClockParts {
+  const parts = clockFormatter(timezone).formatToParts(new Date(timestamp));
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return {
     date: `${values.year}-${values.month}-${values.day}`,
