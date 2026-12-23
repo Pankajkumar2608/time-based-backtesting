@@ -187,15 +187,15 @@ export class MarketDataBook {
     if (cached) return cached;
     if (this.missing[source].has(symbol)) return undefined;
     if (!this.lazyDir) return undefined;
-    try {
-      const loaded = this.readLazyFile(source, symbol);
-      this.acceptLoaded(loaded, `${source}:${symbol}`, source);
-      this.remember(source, symbol, loaded);
-      return loaded;
-    } catch {
+    if (!this.hasStoredSeries(source, symbol)) {
       this.missing[source].add(symbol);
       return undefined;
     }
+    // A file that exists but cannot be read is an error. Treating it as "no data" silently drops trades.
+    const loaded = this.readLazyFile(source, symbol);
+    this.acceptLoaded(loaded, `${source}:${symbol}`, source);
+    this.remember(source, symbol, loaded);
+    return loaded;
   }
 
   private readLazyFile(source: PriceSource, symbol: string): PackedCandleSeries {

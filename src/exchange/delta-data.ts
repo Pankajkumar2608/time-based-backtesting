@@ -4,6 +4,7 @@ import type { Candle, MarketDataset, OptionInstrument } from "../domain/types";
 import { writeDatasetManifest, writePackedSeries, type DatasetManifest } from "../data/dataset-store";
 import { packCandleObjects, packedLength, packedMissingMinutes, unpackAll, type PackedCandleSeries } from "../data/packed-candles";
 import { parquetFileName, readParquetSeries } from "../data/parquet-candles";
+import { lastTimestamp } from "../data/series-merge";
 import { parseDeltaOptionSymbol } from "../utils/time";
 
 const DEFAULT_BASE_URL = "https://api.india.delta.exchange";
@@ -458,18 +459,21 @@ export async function downloadDeltaIndiaOptionsToDirectory(
     const instrumentEnd = Math.min(options.endAt, instrument.expiryAt);
     const cachedOption = await readExistingSeries(outDir, "option", instrument.symbol);
     const cachedMark = options.includeMarkPrice ? await readExistingSeries(outDir, "mark", instrument.symbol) : undefined;
-    const optionReady = cachedOption !== undefined && packedLength(cachedOption) > 0;
-    const markReady = !options.includeMarkPrice || (cachedMark !== undefined && packedLength(cachedMark) > 0);
-    const traded = optionReady
+    // A contract saved while still live stops short of this run's end and must be fetched again.
+    const reachesEnd = (series: PackedCandleSeries | undefined): series is PackedCandleSeries =>
+      (lastTimestamp(series) ?? Number.NEGATIVE_INFINITY) >= instrumentEnd - 60 * MINUTE_MS;
+    const optionReady = reachesEnd(cachedOption);
+    const markReady = !options.includeMarkPrice || reachesEnd(cachedMark);
+    const traded = reachesEnd(cachedOption)
       ? cachedOption
       : await client.getPackedCandles(instrument.symbol, instrumentStart, instrumentEnd);
     const marks = !options.includeMarkPrice
       ? packCandleObjects([])
-      : markReady
-        ? cachedMark!
+      : reachesEnd(cachedMark)
+        ? cachedMark
         : await client.getPackedCandles(`MARK:${instrument.symbol}`, instrumentStart, instrumentEnd);
     if (packedLength(traded)) {
-      if (!cachedOption) await writePackedSeries(outDir, "option", instrument.symbol, traded);
+      if (!optionReady) await writePackedSeries(outDir, "option", instrument.symbol, traded);
       optionSymbols.push(instrument.symbol);
       optionCandleCount += packedLength(traded);
       const missing = packedMissingMinutes(traded);
@@ -478,7 +482,7 @@ export async function downloadDeltaIndiaOptionsToDirectory(
       noDataSymbols.push(instrument.symbol);
     }
     if (packedLength(marks)) {
-      if (!cachedMark || !packedLength(cachedMark)) await writePackedSeries(outDir, "mark", instrument.symbol, marks);
+      if (!markReady) await writePackedSeries(outDir, "mark", instrument.symbol, marks);
       markSymbols.push(instrument.symbol);
       markCandleCount += packedLength(marks);
     }

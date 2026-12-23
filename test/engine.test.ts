@@ -1,3 +1,7 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MarketDataBook } from "../src/data/market-data";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { OptionsBacktester, type BacktestStrategy, type Candle, type MarketDataset, type OptionInstrument } from "../src/index";
@@ -189,6 +193,16 @@ test("1-OTM and 1-ITM count from ATM when spot sits just off the ATM strike", ()
       assert.equal(result.fills[0]?.symbol, `${right}-${expected}`, `${kind} ${right} at spot ${spot}`);
     }
   }
+});
+
+test("an unreadable candle file fails the run instead of looking like missing data", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bad-series-"));
+  mkdirSync(join(dir, "candles", "option"), { recursive: true });
+  writeFileSync(join(dir, "candles", "option", "C-BTC-100-181226.json"), "not json");
+  const book = new MarketDataBook(baseDataset({}, [instrument("C-BTC-100-181226", "call", 100)]), { lazyDir: dir });
+  assert.throws(() => book.candle("traded", "C-BTC-100-181226", t0));
+  assert.equal(book.candle("traded", "absent", t0), undefined);
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test("1-OTM miss names the loaded strikes and spot", () => {

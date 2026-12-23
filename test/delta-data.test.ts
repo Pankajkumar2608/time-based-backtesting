@@ -451,3 +451,33 @@ test("an optional symbol budget still keeps a 1-OTM call and put on each retaine
     assert.ok(put && put.strike < 100_000);
   }
 });
+
+test("a later download refetches a contract that was saved while still live", async () => {
+  const from = Date.UTC(2026, 11, 10, 0, 0, 0);
+  const symbol = "C-BTC-100-181226";
+  const fetcher = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v2/products") {
+      return jsonResponse({ success: true, result: [{
+        symbol, contract_value: "0.001", tick_size: "0.1",
+        launch_time: new Date(from).toISOString(),
+      }] });
+    }
+    const result = [];
+    for (let time = Number(url.searchParams.get("start")); time <= Number(url.searchParams.get("end")); time += 60) {
+      result.push({ time, open: 100, high: 101, low: 99, close: 100, volume: 1 });
+    }
+    return jsonResponse({ success: true, result });
+  }) as typeof fetch;
+
+  const dir = await mkdtemp(join(tmpdir(), "tradzy-stale-"));
+  const { downloadDeltaIndiaOptionsToDirectory } = await import("../src/exchange/delta-data");
+  const options = { startAt: from, underlyings: ["BTC"], indexSymbols: { BTC: ".DEXBTUSD" }, strikeBandPct: 0, fetcher, outDir: dir };
+  try {
+    await downloadDeltaIndiaOptionsToDirectory({ ...options, endAt: from + 60 * 60_000 });
+    const later = await downloadDeltaIndiaOptionsToDirectory({ ...options, endAt: from + 300 * 60_000 });
+    assert.equal(later.optionCandleCount, 301);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

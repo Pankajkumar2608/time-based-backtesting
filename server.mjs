@@ -27,6 +27,7 @@ const PORT = Number(process.env.PORT || 3010);
 const INTERNAL_KEY = process.env.OPTIONS_BACKTEST_INTERNAL_KEY || "";
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES || 2 * 1024 * 1024);
 
+const MAX_FINISHED_JOBS = 50;
 const jobs = new Map();
 let running = false;
 const queue = [];
@@ -75,6 +76,11 @@ async function handleApi(req, res, url) {
     if (!["BTC", "ETH"].includes(underlying)) {
       return sendJson(res, 400, { error: "Underlying must be BTC or ETH." });
     }
+    const mismatched = legUnderlyings(strategy.rules).filter((item) => item !== underlying);
+    if (mismatched.length) {
+      return sendJson(res, 400, { error: `Strategy legs use ${mismatched[0]} but the request is for ${underlying}.` });
+    }
+    pruneJobs();
     const jobId = randomUUID();
     const job = {
       jobId,
@@ -101,6 +107,18 @@ async function handleApi(req, res, url) {
   }
 
   return sendJson(res, 404, { error: "Not found" });
+}
+
+function legUnderlyings(node) {
+  if (!node || typeof node !== "object") return [];
+  const own = node.selector?.underlying ? [String(node.selector.underlying)] : [];
+  return own.concat(Object.values(node).flatMap(legUnderlyings));
+}
+
+// Finished jobs hold full results in memory; keep only the latest ones.
+function pruneJobs() {
+  const finished = [...jobs.values()].filter((job) => job.status === "done" || job.status === "failed");
+  for (const job of finished.slice(0, Math.max(0, finished.length - MAX_FINISHED_JOBS))) jobs.delete(job.jobId);
 }
 
 async function datasetStatus() {
@@ -207,7 +225,7 @@ function runBacktestWorker(jobId, dir, strategy) {
     });
     worker.on("error", (error) => finish(error));
     worker.on("exit", (code) => {
-      if (code !== 0) finish(new Error(`Backtest worker exited ${code}`));
+      finish(new Error(`Backtest worker exited ${code} without a result`));
     });
   });
 }

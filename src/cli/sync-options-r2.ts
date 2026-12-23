@@ -186,7 +186,6 @@ function lastCachedTimestamp(manifest: DatasetManifest): number | undefined {
 
 async function uploadUnderlying(underlying: string, cacheDir: string, manifest: DatasetManifest): Promise<void> {
   const prefix = optionsPrefix(underlying);
-  await r2PutBytes(`${prefix}/manifest.json`, JSON.stringify(manifest), "application/json");
   const keep = new Set<string>([`${prefix}/manifest.json`]);
   for (const kind of ["underlying", "option", "mark"] as const) {
     const folder = join(cacheDir, "candles", kind);
@@ -198,6 +197,8 @@ async function uploadUnderlying(underlying: string, cacheDir: string, manifest: 
       keep.add(key);
     }
   }
+  // Uploaded after the candles it lists, so readers never see a manifest ahead of its files.
+  await r2PutBytes(`${prefix}/manifest.json`, JSON.stringify(manifest), "application/json");
   for (const object of await r2List(`${prefix}/`)) {
     if (!keep.has(object.key)) await r2Delete(object.key);
   }

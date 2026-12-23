@@ -1545,7 +1545,7 @@ function resolveOperand(operand: Operand, context: EvaluationContext): Scalar {
       }
       return positions.reduce((sum, position) => {
         const sign = position.side === "buy" ? 1 : -1;
-        return sum + ((position.latestMarkPremium ?? position.latestPremium) - position.entryPrice) * position.contracts * position.instrument.contractMultiplier * sign;
+        return sum + ((position.latestMarkPremium ?? position.latestPremium) - position.entryPrice) * position.contracts * position.instrument.contractMultiplier * sign * context.quoteToAccountFx;
       }, 0);
     }
     case "variable": return context.variables.get(operand.name);
