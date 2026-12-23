@@ -911,11 +911,35 @@ test("ATM uses the nearest listed strike, not a farther contract that happened t
   assert.notEqual(result.fills[0]?.price, 44_200);
 });
 
+test("ATM skips a 100-step catalog strike that is not in the candle database", () => {
+  const lower = instrument("C-BTC-46200-181226", "call", 46_200);
+  const ghost = instrument("C-BTC-46300-181226", "call", 46_300);
+  const listed = instrument("C-BTC-46400-181226", "call", 46_400);
+  const dataset = baseDataset({
+    [lower.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 500)),
+    [listed.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 480)),
+  }, [lower, ghost, listed]);
+  dataset.underlyingCandles.BTC = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 46_345));
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "atm", legs: [{
+      id: "call", side: "sell", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills[0]?.symbol, listed.symbol);
+  assert.notEqual(result.fills[0]?.symbol, ghost.symbol);
+});
+
 test("ATM does not silently substitute a farther strike when the true ATM has no quote", () => {
   const lower = instrument("C-BTC-44200-181226", "call", 44_200);
   const atm = instrument("C-BTC-44400-181226", "call", 44_400);
   const dataset = baseDataset({
     [lower.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 443.55)),
+    [atm.symbol]: [candle(t0 + 5 * 60_000, 420.1)],
   }, [lower, atm]);
   dataset.underlyingCandles.BTC = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 44_355));
   const strategy = baseStrategy();

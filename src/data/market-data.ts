@@ -171,6 +171,17 @@ export class MarketDataBook {
     return series ? packedLength(series) : 0;
   }
 
+  /** True when this contract has candle files/series — does not load parquet. */
+  hasStoredSeries(source: PriceSource, symbol: string): boolean {
+    const cached = this.packed[source].get(symbol);
+    if (cached) return packedLength(cached) > 0;
+    if (this.missing[source].has(symbol)) return false;
+    if (!this.lazyDir) return false;
+    const folder = join(this.lazyDir, "candles", SOURCE_DIR[source]);
+    return existsSync(join(folder, parquetFileName(symbol)))
+      || existsSync(join(folder, packedFileName(symbol)));
+  }
+
   private series(source: PriceSource, symbol: string): PackedCandleSeries | undefined {
     const cached = this.packed[source].get(symbol);
     if (cached) return cached;

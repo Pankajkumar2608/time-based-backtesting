@@ -582,7 +582,13 @@ export class OptionsBacktester {
         instrument.expiryAt > timestamp
         && (instrument.launchTime ?? 0) <= timestamp
         && (expiryAt === undefined || instrument.expiryAt === expiryAt)
+        && this.hasMarketData(market, instrument)
       );
+  }
+
+  private hasMarketData(market: MarketDataBook, instrument: OptionInstrument): boolean {
+    return market.hasStoredSeries("traded", instrument.symbol)
+      || market.hasStoredSeries("mark", instrument.symbol);
   }
 
   private nearestListedStrike(strikes: number[], spot: number): number | undefined {
@@ -599,6 +605,7 @@ export class OptionsBacktester {
     const expiries: number[] = [];
     for (const instrument of market.instrumentsFor(leg.selector.underlying, leg.selector.right)) {
       if (instrument.expiryAt <= timestamp || (instrument.launchTime ?? 0) > timestamp) continue;
+      if (!this.hasMarketData(market, instrument)) continue;
       if (expiries[expiries.length - 1] !== instrument.expiryAt) expiries.push(instrument.expiryAt);
     }
     return expiries;
