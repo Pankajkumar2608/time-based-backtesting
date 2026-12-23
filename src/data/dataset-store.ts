@@ -20,6 +20,7 @@ export interface DatasetManifest {
   optionSymbols: string[];
   markSymbols: string[];
   underlyingSymbols: string[];
+  underlyingPrice?: MarketDataset["underlyingPrice"];
   optionCandleCount: number;
   markCandleCount: number;
   underlyingCandleCount: number;
@@ -69,6 +70,9 @@ export async function loadMarketDataBook(path: string): Promise<MarketDataBook> 
     }
     await ensureEngineCache(path);
     const manifest = JSON.parse(readFileSync(join(path, "manifest.json"), "utf8")) as DatasetManifest;
+    if (manifest.source === "delta" && manifest.underlyingPrice !== "futures") {
+      throw new Error(`Data at ${path} was built from spot prices. Run the backfill again to download futures data.`);
+    }
     const underlying: Record<string, PackedCandleSeries> = {};
     for (const symbol of manifest.underlyingSymbols) {
       underlying[symbol] = await readSeriesFile(join(path, "candles", "underlying"), symbol);
@@ -79,6 +83,7 @@ export async function loadMarketDataBook(path: string): Promise<MarketDataBook> 
       resolution: "1m",
       timezone: manifest.timezone,
       generatedAt: manifest.generatedAt,
+      underlyingPrice: manifest.underlyingPrice,
       range: manifest.range,
       instruments: manifest.instruments,
       optionCandles: {},

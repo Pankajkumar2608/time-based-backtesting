@@ -1,3 +1,4 @@
+import { localClockParts } from "../src/utils/time";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -203,6 +204,65 @@ test("an unreadable candle file fails the run instead of looking like missing da
   assert.throws(() => book.candle("traded", "C-BTC-100-181226", t0));
   assert.equal(book.candle("traded", "absent", t0), undefined);
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("short data gaps are silent and long ones are reported", () => {
+  const call = instrument("C-BTC-100-181226", "call", 100);
+  for (const gap of [1, 6]) {
+    const dataset = baseDataset({ [call.symbol]: Array.from({ length: 20 }, (_, i) => candle(t0 + i * 60_000, 12)) }, [call], 20);
+    dataset.underlyingCandles.BTC = dataset.underlyingCandles.BTC!.filter((item) =>
+      item.timestamp < t0 + 5 * 60_000 || item.timestamp >= t0 + (5 + gap) * 60_000);
+    const strategy = baseStrategy(t0, t0 + 19 * 60_000);
+    strategy.rules = [{
+      id: "entry",
+      trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+      actions: [{ type: "open_position", groupId: "g", legs: [{
+        id: "call", side: "sell", contracts: 1,
+        selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+      }] }],
+    }, {
+      id: "exit",
+      trigger: { type: "time", at: "09:05", timezone: TZ, frequency: "once" },
+      actions: [{ type: "close_position", groupId: "g", reason: "scheduled_exit" }],
+    }];
+    const result = new OptionsBacktester().run(dataset, strategy);
+    assert.equal(result.trades[0]?.exitAt, t0 + (5 + gap) * 60_000);
+    assert.equal(result.warnings.some((warning) => warning.code === "LATE_SCHEDULED_EXIT"), gap > 5);
+  }
+});
+
+test("cached timezone conversion matches Intl across DST changes", () => {
+  for (const zone of ["Asia/Kolkata", "America/New_York", "Australia/Lord_Howe"]) {
+    const format = new Intl.DateTimeFormat("en-GB", { timeZone: zone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    for (let at = Date.UTC(2026, 0, 1); at < Date.UTC(2027, 0, 1); at += 17 * 60_000) {
+      const local = localClockParts(at, zone);
+      const expected = format.format(new Date(at));
+      assert.equal(`${String(local.hour).padStart(2, "0")}:${String(local.minute).padStart(2, "0")}`, expected);
+    }
+  }
+});
+
+test("expiry settles on the index series when the dataset has one", () => {
+  const expiryAt = zonedDateTimeToEpoch("2026-12-16", "17:30", TZ);
+  const start = expiryAt - 30 * 60_000;
+  const option = instrument("C-BTC-100-161226", "call", 100, expiryAt);
+  const minutes = Array.from({ length: 31 }, (_, i) => start + i * 60_000);
+  const dataset = baseDataset({ [option.symbol]: minutes.slice(0, 30).map((at) => candle(at, 12)) }, [option]);
+  dataset.underlyingCandles = {
+    BTC: minutes.map((at) => candle(at, 130)),
+    "BTC:INDEX": minutes.map((at) => candle(at, 110)),
+  };
+  const strategy = baseStrategy(start, expiryAt);
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "17:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "g", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "fixed", value: 100 } },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.trades[0]?.exitPrice, 10);
 });
 
 test("1-OTM miss names the loaded strikes and spot", () => {

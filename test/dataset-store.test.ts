@@ -45,6 +45,7 @@ test("engine reads parquet without writing a JSON copy", async () => {
     await writePackedSeries(dir, "mark", "C-BTC-100-181226", series);
     await writeDatasetManifest(dir, {
       source: "delta",
+      underlyingPrice: "futures",
       exchange: "delta-india",
       resolution: "1m",
       timezone: "Asia/Kolkata",

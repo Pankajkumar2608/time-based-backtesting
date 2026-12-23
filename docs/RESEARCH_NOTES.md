@@ -22,7 +22,7 @@ Research snapshot date: 16 December 2026. Confirm the exchange docs again before
 6. Delta India options fee help describes a 0.010% notional fee capped at 3.5% of option premium, plus 18% GST on fees. It also describes no trading fee when a short option expires worthless. The model calculates fee as `min(notional × 0.0001, premium value × 0.035) × 1.18` by default.
 7. Delta India option margin guidance states a base short-option initial margin of index × 0.5% + option mark premium, and maintenance margin of index × 0.25% + option mark premium. Product metadata takes precedence when supplied.
 8. Product metadata includes margin scaling fields. This implementation currently imports base initial/maintenance rates, but does not implement all size-dependent scaling or portfolio offset logic. This is explicitly called out as a limitation.
-9. The current API documentation identifies the BTC index series `.DEXBTUSD`; default index symbols in the downloader use `.DEXBTUSD`, `.DEETHUSD`, `.DESOLUSD`. Confirm available underlyings and symbol names against live product/index catalogue output before expanding the list.
+9. The current API documentation identifies the BTC index series `.DEXBTUSD`; the downloader takes strikes and conditions from the perpetual futures (`BTCUSD`, `ETHUSD`) and uses the index only for settlement. Default index symbols use `.DEXBTUSD`, `.DEETHUSD`, `.DESOLUSD`. Confirm available underlyings and symbol names against live product/index catalogue output before expanding the list.
 
 ## Fee model boundary
 

@@ -1,4 +1,5 @@
 import { MarketDataBook } from "../data/market-data";
+import { settlementSeries } from "../data/series-names";
 import { calculateDeltaIndiaOptionFee } from "../exchange/delta-fees";
 import { onStrikeGrid, roundToStrikeGrid, strikeStep } from "../exchange/delta-india-strikes";
 import { localClockParts } from "../utils/time";
@@ -25,6 +26,8 @@ import type {
 } from "../domain/types";
 
 const MINUTE_MS = 60_000;
+// Data holes up to this long are handled silently; longer ones change results enough to report.
+const TOLERATED_GAP_MINUTES = 5;
 
 type Scalar = number | string | boolean | undefined;
 
@@ -63,6 +66,7 @@ interface SimulationState {
   trades: ClosedTrade[];
   equityCurve: EquityPoint[];
   warnings: BacktestWarning[];
+  warningKeys: Set<string>;
   variables: Map<string, Scalar>;
   pending: PendingActions[];
   firedRules: Set<string>;
@@ -79,6 +83,7 @@ interface SimulationState {
   liquidationQueued: boolean;
   highestGroupPnl: Map<string, number>;
   groupRealizedBaseline: Map<string, number>;
+  groupRealized: Map<string, number>;
   queuedGroupRiskExits: Set<string>;
   now: number;
 }
@@ -94,6 +99,7 @@ export class OptionsBacktester {
       trades: [],
       equityCurve: [],
       warnings: [],
+      warningKeys: new Set(),
       variables: new Map(),
       pending: [],
       firedRules: new Set(),
@@ -110,6 +116,7 @@ export class OptionsBacktester {
       liquidationQueued: false,
       highestGroupPnl: new Map(),
       groupRealizedBaseline: new Map(),
+      groupRealized: new Map(),
       queuedGroupRiskExits: new Set(),
       now: strategy.startAt,
     };
@@ -117,9 +124,9 @@ export class OptionsBacktester {
     const underlyings = [...new Set(strategy.rules.flatMap((rule) => collectActionUnderlyings(rule.actions)))];
     const timeline = market.timestamps(strategy.startAt, strategy.endAt, underlyings.length ? underlyings : undefined);
     if (!timeline.length) {
-      throw new Error("No underlying index candles exist in the requested backtest range");
+      throw new Error("No futures candles exist in the requested backtest range");
     }
-    if (timeline[0]! > strategy.startAt + MINUTE_MS) {
+    if (timeline[0]! > strategy.startAt + TOLERATED_GAP_MINUTES * MINUTE_MS) {
       const lagMinutes = Math.round((timeline[0]! - strategy.startAt) / MINUTE_MS);
       const start = localClockParts(strategy.startAt, strategy.timezone);
       const first = localClockParts(timeline[0]!, strategy.timezone);
@@ -135,9 +142,14 @@ export class OptionsBacktester {
     const canSkipIdle = timeRules.length > 0 && !strategy.rules.some((rule) => rule.trigger.type === "bar_close");
     const fireTimes = canSkipIdle ? scheduledFireTimes(timeline, timeRules) : undefined;
 
+    let previousTimestamp: number | undefined;
     for (const timestamp of timeline) {
+      // Scheduled times that fell inside a hole in the underlying candles.
+      const missed = previousTimestamp === undefined ? [] : missedSchedules(previousTimestamp, timestamp, timeRules);
+      previousTimestamp = timestamp;
       if (
         fireTimes
+        && !missed.length
         && state.positions.length === 0
         && state.pending.length === 0
         && !fireTimes.has(timestamp)
@@ -156,6 +168,7 @@ export class OptionsBacktester {
 
       this.settleExpiredPositions(timestamp, market, strategy, state);
       this.executePendingActions(timestamp, market, strategy, state, currentUnderlyingCandles);
+      this.handleMissedSchedules(missed, timestamp, market, strategy, state, currentUnderlyingCandles);
       this.fireTimeRules(timestamp, market, strategy, state, currentUnderlyingCandles);
       this.processIntrabarRisk(timestamp, market, strategy, state, currentUnderlyingCandles);
       this.refreshPositionMarks(timestamp, market, strategy, state);
@@ -221,14 +234,44 @@ export class OptionsBacktester {
     for (const rule of rules) {
       const trigger = rule.trigger as Extract<RuleTrigger, { type: "time" }>;
       const local = localClockParts(timestamp, trigger.timezone);
-      const [hour, minute] = trigger.at.split(":").map(Number);
-      if (local.hour !== hour || local.minute !== minute) continue;
-      if (trigger.frequency === "weekdays" && !(trigger.weekdays ?? [1, 2, 3, 4, 5]).includes(local.weekday)) continue;
+      if (!matchesSchedule(trigger, local)) continue;
       const fireKey = trigger.frequency === "once" ? rule.id : `${rule.id}:${local.date}`;
       if (state.firedRules.has(fireKey)) continue;
       const context = this.context(timestamp, market, strategy, state, candles, undefined, "open");
       if (rule.condition && !evaluateCondition(rule.condition, context)) continue;
       state.firedRules.add(fireKey);
+      this.executeActions(rule.actions, timestamp, market, strategy, state, candles, rule.id);
+    }
+  }
+
+  // A rule whose minute is missing runs at the next candle. Past the tolerance, exits still run but entries are skipped.
+  private handleMissedSchedules(
+    missed: Array<{ rule: StrategyRule; scheduledAt: number }>,
+    timestamp: number,
+    market: MarketDataBook,
+    strategy: BacktestStrategy,
+    state: SimulationState,
+    candles: Map<string, Candle>,
+  ): void {
+    for (const { rule, scheduledAt } of missed) {
+      const trigger = rule.trigger as Extract<RuleTrigger, { type: "time" }>;
+      const local = localClockParts(scheduledAt, trigger.timezone);
+      const fireKey = trigger.frequency === "once" ? rule.id : `${rule.id}:${local.date}`;
+      if (state.firedRules.has(fireKey)) continue;
+      const when = `${local.date} ${padClock(local.hour)}:${padClock(local.minute)}`;
+      const late = timestamp - scheduledAt > TOLERATED_GAP_MINUTES * MINUTE_MS;
+      const exitOnly = rule.actions.every((action) => action.type === "close_position");
+      if (late && !exitOnly) {
+        this.warn(state, "MISSED_SCHEDULED_ENTRY", `No futures candle at ${when}; rule ${rule.id} did not run.`, scheduledAt);
+        continue;
+      }
+      const context = this.context(timestamp, market, strategy, state, candles, undefined, "open");
+      if (rule.condition && !evaluateCondition(rule.condition, context)) continue;
+      state.firedRules.add(fireKey);
+      if (exitOnly && !state.positions.length) continue;
+      if (late) {
+        this.warn(state, "LATE_SCHEDULED_EXIT", `No futures candle at ${when}; rule ${rule.id} ran at the next available minute.`, timestamp);
+      }
       this.executeActions(rule.actions, timestamp, market, strategy, state, candles, rule.id);
     }
   }
@@ -376,7 +419,7 @@ export class OptionsBacktester {
         ?? market.candleAtOrBefore("underlying", leg.selector.underlying, timestamp);
       const spot = underlyingCandle?.open ?? state.latestUnderlyingCloses.get(leg.selector.underlying);
       if (!spot || !Number.isFinite(spot)) {
-        this.warn(state, "MISSING_UNDERLYING_PRICE", `No underlying index price available for ${leg.selector.underlying}; package ${groupId} was not opened.`, timestamp);
+        this.warn(state, "MISSING_UNDERLYING_PRICE", `No futures price available for ${leg.selector.underlying}; package ${groupId} was not opened.`, timestamp);
         return;
       }
       spots.push(spot);
@@ -473,8 +516,7 @@ export class OptionsBacktester {
     }
 
     if (!state.positions.some((position) => position.groupId === groupId)) {
-      const alreadyRealized = state.trades.filter((trade) => trade.groupId === groupId).reduce((sum, trade) => sum + trade.netPnl, 0);
-      state.groupRealizedBaseline.set(groupId, alreadyRealized);
+      state.groupRealizedBaseline.set(groupId, state.groupRealized.get(groupId) ?? 0);
       state.highestGroupPnl.delete(groupId);
     }
     state.positions.push(...proposedPositions);
@@ -852,7 +894,8 @@ export class OptionsBacktester {
       const candle = market.candle("traded", position.instrument.symbol, timestamp);
       const previous = state.lastOptionCloses.get(position.instrument.symbol);
       const price = candle?.open ?? previous ?? position.latestPremium;
-      if (!candle) {
+      const lastTradedAt = candle ? timestamp : market.candleAtOrBefore("traded", position.instrument.symbol, timestamp)?.timestamp;
+      if (lastTradedAt === undefined || timestamp - lastTradedAt > TOLERATED_GAP_MINUTES * MINUTE_MS) {
         this.warn(state, "CLOSE_WITH_STALE_PRICE", `Closing ${position.instrument.symbol} without a current candle; last available traded close was used.`, timestamp, position.instrument.symbol);
       }
       const underlying = market.candleAtOrBefore("underlying", position.instrument.underlying, timestamp);
@@ -907,6 +950,7 @@ export class OptionsBacktester {
     const grossPnl = (price - existing.entryPrice) * closeContracts * existing.instrument.contractMultiplier * direction * fx;
     const netPnl = grossPnl - allocatedEntryFee - exitCharges;
     state.realizedGrossPnl += grossPnl;
+    state.groupRealized.set(existing.groupId, (state.groupRealized.get(existing.groupId) ?? 0) + netPnl);
     state.totalFees += exitCharges;
     existing.entryFeeRemaining -= allocatedEntryFee;
     existing.contracts -= closeContracts;
@@ -973,7 +1017,7 @@ export class OptionsBacktester {
     for (const position of expired) {
       const settlement = this.getSettlementPrice(position.instrument, market, timestamp);
       if (!settlement) {
-        this.warn(state, "MISSING_EXPIRY_SETTLEMENT", `Cannot settle ${position.instrument.symbol}: official settlement price and full 30-minute index TWAP are unavailable. Position remains open.`, timestamp, position.instrument.symbol);
+        this.warn(state, "MISSING_EXPIRY_SETTLEMENT", `Cannot settle ${position.instrument.symbol}: official settlement price is unavailable and too many of the 30 index minutes are missing. Position remains open.`, timestamp, position.instrument.symbol);
         continue;
       }
       const feeSpot = settlement.spotPrice ?? position.latestSpotPrice;
@@ -1015,12 +1059,15 @@ export class OptionsBacktester {
   }
 
   private calculateUnderlyingTwap(underlying: string, expiryAt: number, market: MarketDataBook): number | undefined {
+    // Exchange settlement is on the index, not futures. Custom datasets with one series use that.
+    const index = settlementSeries(underlying);
+    const series = market.allUnderlyingSymbols().includes(index) ? index : underlying;
     const values: number[] = [];
     for (let minute = 30; minute >= 1; minute -= 1) {
-      const candle = market.candle("underlying", underlying, expiryAt - minute * MINUTE_MS);
-      if (!candle) return undefined;
-      values.push(candle.close);
+      const candle = market.candle("underlying", series, expiryAt - minute * MINUTE_MS);
+      if (candle) values.push(candle.close);
     }
+    if (values.length < 30 - TOLERATED_GAP_MINUTES) return undefined;
     return values.reduce((sum, value) => sum + value, 0) / values.length;
   }
 
@@ -1112,9 +1159,7 @@ export class OptionsBacktester {
     for (const [groupId, positions] of groups) {
       if (state.queuedGroupRiskExits.has(groupId)) continue;
       const risk = positions[0]!.groupRisk!;
-      const realizedSinceEntry = state.trades
-        .filter((trade) => trade.groupId === groupId)
-        .reduce((sum, trade) => sum + trade.netPnl, 0)
+      const realizedSinceEntry = (state.groupRealized.get(groupId) ?? 0)
         - (state.groupRealizedBaseline.get(groupId) ?? 0);
       const openGross = this.calculateUnrealizedPnl(positions, fx);
       const remainingEntryFees = positions.reduce((sum, position) => sum + position.entryFeeRemaining, 0);
@@ -1331,7 +1376,9 @@ export class OptionsBacktester {
   }
 
   private warn(state: SimulationState, code: string, message: string, timestamp?: number, symbol?: string): void {
-    if (state.warnings.some((warning) => warning.code === code && warning.symbol === symbol && warning.message === message)) return;
+    const key = `${code}\0${symbol ?? ""}\0${message}`;
+    if (state.warningKeys.has(key)) return;
+    state.warningKeys.add(key);
     state.warnings.push({ code, message, timestamp, symbol });
   }
 
@@ -1342,7 +1389,7 @@ export class OptionsBacktester {
       "Intrabar stop/target ordering cannot be inferred from 1-minute OHLC; stop-first is the default conservative tie-breaker.",
       "Delta India options fee defaults: 0.010% of underlying notional, capped at 3.5% of premium, plus 18% GST.",
       "Expiry uses the exchange settlement_price when present. If it is absent, the engine estimates intrinsic value from the prior 30 one-minute index closes and labels that approximation.",
-      "Short-option initial margin uses product metadata when supplied, otherwise index × 0.5% + mark premium; maintenance uses metadata or index × 0.25% + mark premium.",
+      "Short-option initial margin uses product metadata when supplied, otherwise futures price × 0.5% + mark premium; maintenance uses metadata or futures price × 0.25% + mark premium.",
       "Delta's portfolio margin offsets, liquidation sequence and ADL are not reproduced; maintenance-triggered closes are estimates.",
       "This is a historical simulator on 1-minute candles, not live order-book matching.",
     ];
@@ -1357,18 +1404,32 @@ export class OptionsBacktester {
 
 function scheduledFireTimes(timeline: number[], rules: StrategyRule[]): Set<number> {
   const fireTimes = new Set<number>();
-  for (const timestamp of timeline) {
+    for (const timestamp of timeline) {
     for (const rule of rules) {
       const trigger = rule.trigger as Extract<RuleTrigger, { type: "time" }>;
-      const local = localClockParts(timestamp, trigger.timezone);
-      const [hour, minute] = trigger.at.split(":").map(Number);
-      if (local.hour !== hour || local.minute !== minute) continue;
-      if (trigger.frequency === "weekdays" && !(trigger.weekdays ?? [1, 2, 3, 4, 5]).includes(local.weekday)) continue;
+      if (!matchesSchedule(trigger, localClockParts(timestamp, trigger.timezone))) continue;
       fireTimes.add(timestamp);
       break;
     }
   }
   return fireTimes;
+}
+
+function matchesSchedule(trigger: Extract<RuleTrigger, { type: "time" }>, local: ReturnType<typeof localClockParts>): boolean {
+  const [hour, minute] = trigger.at.split(":").map(Number);
+  if (local.hour !== hour || local.minute !== minute) return false;
+  return trigger.frequency !== "weekdays" || (trigger.weekdays ?? [1, 2, 3, 4, 5]).includes(local.weekday);
+}
+
+function missedSchedules(after: number, before: number, rules: StrategyRule[]): Array<{ rule: StrategyRule; scheduledAt: number }> {
+  const missed: Array<{ rule: StrategyRule; scheduledAt: number }> = [];
+  for (let scheduledAt = after + MINUTE_MS; scheduledAt < before; scheduledAt += MINUTE_MS) {
+    for (const rule of rules) {
+      const trigger = rule.trigger as Extract<RuleTrigger, { type: "time" }>;
+      if (matchesSchedule(trigger, localClockParts(scheduledAt, trigger.timezone))) missed.push({ rule, scheduledAt });
+    }
+  }
+  return missed;
 }
 
 function collectActionUnderlyings(actions: StrategyAction[]): string[] {

@@ -28,6 +28,20 @@ const INTERNAL_KEY = process.env.OPTIONS_BACKTEST_INTERNAL_KEY || "";
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES || 2 * 1024 * 1024);
 
 const MAX_FINISHED_JOBS = 50;
+const MAJOR_WARNINGS = new Set([
+  "DATA_START_GAP",
+  "MISSED_SCHEDULED_ENTRY",
+  "LATE_SCHEDULED_EXIT",
+  "MISSING_UNDERLYING_PRICE",
+  "NO_MATCHING_OPTION",
+  "NO_COMMON_EXPIRY",
+  "MISSING_OPTION_CANDLE",
+  "MARGIN_LIMIT_REJECTED",
+  "CLOSE_WITH_STALE_PRICE",
+  "MISSING_EXPIRY_SETTLEMENT",
+  "ESTIMATED_LIQUIDATION",
+  "OPEN_POSITIONS_AT_DATA_END",
+]);
 const jobs = new Map();
 let running = false;
 const queue = [];
@@ -186,6 +200,8 @@ async function runJob(job) {
       equityCurve: downsample(result.equityCurve, 400),
       trades: result.trades.slice(0, 2000),
       fills: result.fills.slice(0, 4000),
+      // Only problems that change trades or P&L reach the user; the saved result file keeps all of them.
+      warnings: result.warnings.filter((warning) => MAJOR_WARNINGS.has(warning.code)).slice(0, 500),
       resultPath,
     };
     log("done", {

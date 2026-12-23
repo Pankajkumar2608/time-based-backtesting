@@ -34,7 +34,38 @@ function clockFormatter(timezone: string): Intl.DateTimeFormat {
   return created;
 }
 
+const MINUTE_MS = 60_000;
+const DAY_MS = 86_400_000;
+// null marks a day on which the offset changes (DST); those days are converted minute by minute.
+const dayOffsets = new Map<string, Map<number, number | null>>();
+
 export function localClockParts(timestamp: number, timezone: string): LocalClockParts {
+  let days = dayOffsets.get(timezone);
+  if (!days) dayOffsets.set(timezone, days = new Map());
+  const day = Math.floor(timestamp / DAY_MS);
+  let offset = days.get(day);
+  if (offset === undefined) {
+    const first = utcOffset(day * DAY_MS, timezone);
+    offset = first === utcOffset((day + 1) * DAY_MS - MINUTE_MS, timezone) ? first : null;
+    days.set(day, offset);
+  }
+  if (offset === null) return formatClockParts(timestamp, timezone);
+  const local = new Date(timestamp + offset);
+  return {
+    date: local.toISOString().slice(0, 10),
+    hour: local.getUTCHours(),
+    minute: local.getUTCMinutes(),
+    weekday: local.getUTCDay() || 7,
+  };
+}
+
+function utcOffset(timestamp: number, timezone: string): number {
+  const { date, hour, minute } = formatClockParts(timestamp, timezone);
+  const wall = Date.parse(`${date}T00:00:00Z`) + (hour * 60 + minute) * MINUTE_MS;
+  return wall - Math.floor(timestamp / MINUTE_MS) * MINUTE_MS;
+}
+
+function formatClockParts(timestamp: number, timezone: string): LocalClockParts {
   const parts = clockFormatter(timezone).formatToParts(new Date(timestamp));
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return {

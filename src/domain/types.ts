@@ -47,6 +47,8 @@ export interface OptionInstrument {
 }
 
 export interface MarketDataset {
+  /** What the underlying candles are. Delta downloads use "futures". */
+  underlyingPrice?: "futures";
   source: "delta" | "synthetic" | "custom";
   exchange: string;
   resolution: "1m";

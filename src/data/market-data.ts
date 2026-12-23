@@ -34,6 +34,7 @@ export class MarketDataBook {
   private readonly packed: Record<PriceSource, Map<string, PackedCandleSeries>>;
   private readonly missing: Record<PriceSource, Set<string>>;
   private readonly lazyDir?: string;
+  private readonly storedOnDisk = new Map<string, boolean>();
   private cacheLimit: number;
   private readonly sortedUnderlyingTimestamps: Map<string, Float64Array>;
 
@@ -177,9 +178,15 @@ export class MarketDataBook {
     if (cached) return packedLength(cached) > 0;
     if (this.missing[source].has(symbol)) return false;
     if (!this.lazyDir) return false;
-    const folder = join(this.lazyDir, "candles", SOURCE_DIR[source]);
-    return existsSync(join(folder, parquetFileName(symbol)))
-      || existsSync(join(folder, packedFileName(symbol)));
+    const key = `${source}:${symbol}`;
+    let stored = this.storedOnDisk.get(key);
+    if (stored === undefined) {
+      const folder = join(this.lazyDir, "candles", SOURCE_DIR[source]);
+      stored = existsSync(join(folder, parquetFileName(symbol)))
+        || existsSync(join(folder, packedFileName(symbol)));
+      this.storedOnDisk.set(key, stored);
+    }
+    return stored;
   }
 
   private series(source: PriceSource, symbol: string): PackedCandleSeries | undefined {

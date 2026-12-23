@@ -2,7 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
-import { packCandleObjects, type PackedCandleSeries } from "./packed-candles";
+import { packCandleObjects, unpackAll, type PackedCandleSeries } from "./packed-candles";
 
 type ColumnData = { name: string; data: Array<number | bigint>; type: "INT64" | "DOUBLE" };
 
@@ -76,20 +76,41 @@ export function readParquetSeriesSync(path: string): PackedCandleSeries {
   return msg.series;
 }
 
+// Columns are copied straight into typed arrays; building one object per candle first was the slow part.
 export async function readParquetSeries(path: string): Promise<PackedCandleSeries> {
-  const [{ parquetReadObjects }, { compressors: comps }] = await Promise.all([reader(), compressors()]);
+  const [{ parquetRead, parquetMetadata }, { compressors: comps }] = await Promise.all([reader(), compressors()]);
   const bytes = readFileSync(path);
-  const file = {
-    byteLength: bytes.byteLength,
-    slice: (start: number, end?: number) => bytes.buffer.slice(bytes.byteOffset + start, bytes.byteOffset + (end ?? bytes.byteLength)),
+  const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  const metadata = parquetMetadata(buffer);
+  const rows = Number(metadata.num_rows);
+  const columns = new Map<string, Float64Array>();
+  await parquetRead({
+    file: buffer,
+    metadata,
+    compressors: comps,
+    onChunk: ({ columnName, columnData, rowStart }) => {
+      let column = columns.get(columnName);
+      if (!column) columns.set(columnName, column = new Float64Array(rows).fill(Number.NaN));
+      for (let index = 0; index < columnData.length; index += 1) {
+        const value = columnData[index];
+        // INT64 timestamps decode as bigint or Date depending on the column's logical type.
+        column[rowStart + index] = value === null || value === undefined ? Number.NaN : Number(value);
+      }
+    },
+  });
+  const required = (name: string): Float64Array => {
+    const column = columns.get(name) ?? (rows === 0 ? new Float64Array(0) : undefined);
+    if (!column) throw new Error(`Parquet series ${path} has no ${name} column`);
+    return column;
   };
-  const rows = await parquetReadObjects({ file, compressors: comps });
-  return packCandleObjects(rows.map((row) => ({
-    timestamp: Number(row.timestamp),
-    open: Number(row.open),
-    high: Number(row.high),
-    low: Number(row.low),
-    close: Number(row.close),
-    ...(row.volume === undefined ? {} : { volume: Number(row.volume) }),
-  })));
+  const series: PackedCandleSeries = {
+    t: required("timestamp"),
+    o: required("open"),
+    h: required("high"),
+    l: required("low"),
+    c: required("close"),
+    ...(columns.has("volume") ? { v: columns.get("volume")! } : {}),
+  };
+  const sorted = series.t.every((value, index) => index === 0 || value > series.t[index - 1]!);
+  return sorted ? series : packCandleObjects(unpackAll(series));
 }

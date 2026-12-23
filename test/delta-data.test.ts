@@ -94,7 +94,7 @@ test("directory download resumes contracts already saved as parquet", async () =
     const firstCalls = candleCalls;
     assert.ok(firstCalls >= 3);
     await downloadDeltaIndiaOptionsToDirectory(options);
-    assert.equal(candleCalls, firstCalls + 1);
+    assert.equal(candleCalls, firstCalls + 2);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -301,6 +301,7 @@ test("full Delta download maps option metadata and fetches traded, mark and unde
   assert.ok(dataset.markCandles?.["C-BTC-100-181226"]?.length);
   assert.ok(dataset.underlyingCandles.BTC?.length);
   assert.ok(candleRequests.includes(".DEXBTUSD"));
+  assert.ok(candleRequests.includes("BTCUSD"));
   assert.ok(candleRequests.includes("C-BTC-100-181226"));
   assert.ok(candleRequests.includes("MARK:C-BTC-100-181226"));
 });

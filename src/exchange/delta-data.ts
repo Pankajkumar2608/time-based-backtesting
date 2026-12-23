@@ -5,6 +5,7 @@ import { writeDatasetManifest, writePackedSeries, type DatasetManifest } from ".
 import { packCandleObjects, packedLength, packedMissingMinutes, unpackAll, type PackedCandleSeries } from "../data/packed-candles";
 import { parquetFileName, readParquetSeries } from "../data/parquet-candles";
 import { lastTimestamp } from "../data/series-merge";
+import { settlementSeries } from "../data/series-names";
 import { parseDeltaOptionSymbol } from "../utils/time";
 
 const DEFAULT_BASE_URL = "https://api.india.delta.exchange";
@@ -18,7 +19,10 @@ export interface DeltaDownloadOptions {
   startAt: number;
   endAt: number;
   underlyings: string[];
+  /** Index series, used only for expiry settlement. */
   indexSymbols: Record<string, string>;
+  /** Futures series that drives strikes, conditions, fees and margin. */
+  futuresSymbols?: Record<string, string>;
   baseUrl?: string;
   /** Injectable transport for deterministic adapter tests; omit in normal use. */
   fetcher?: typeof fetch;
@@ -270,6 +274,7 @@ export async function downloadDeltaIndiaOptions(options: DeltaDownloadOptions): 
   const client = new DeltaIndiaDataClient(options.baseUrl, options.fetcher, concurrency);
   const underlyings = [...new Set(options.underlyings.map((item) => item.toUpperCase()))];
   const indexSymbols = { ...defaultIndexSymbols(), ...options.indexSymbols };
+  const futuresSymbols = { ...defaultFuturesSymbols(), ...options.futuresSymbols };
   const progress = options.onProgress ?? (() => undefined);
 
   progress(`Fetching Delta India option product catalogue for ${underlyings.join(", ")}…`);
@@ -285,16 +290,21 @@ export async function downloadDeltaIndiaOptions(options: DeltaDownloadOptions): 
       return parsed.expiryAt >= options.startAt && (createdAt === undefined || createdAt <= options.endAt);
     });
 
-  progress(`Found ${products.length} option products. Downloading underlying index candles…`);
+  progress(`Found ${products.length} option products. Downloading futures and settlement index candles…`);
   const underlyingCandles: Record<string, Candle[]> = {};
   await Promise.all(underlyings.map(async (underlying) => {
     const indexSymbol = indexSymbols[underlying];
     if (!indexSymbol) throw new Error(`No Delta index symbol known for ${underlying}; pass --index-symbols ${underlying}:.DE...`);
-    const candles = await client.getCandles(indexSymbol, options.startAt, options.endAt);
-    if (candles.length === 0) {
-      throw new Error(`Delta returned no index candles for ${underlying} (${indexSymbol})`);
-    }
-    underlyingCandles[underlying] = candles;
+    const futuresSymbol = futuresSymbols[underlying];
+    if (!futuresSymbol) throw new Error(`No Delta futures symbol known for ${underlying}`);
+    const [futures, index] = await Promise.all([
+      client.getCandles(futuresSymbol, options.startAt, options.endAt),
+      client.getCandles(indexSymbol, options.startAt, options.endAt),
+    ]);
+    if (futures.length === 0) throw new Error(`Delta returned no futures candles for ${underlying} (${futuresSymbol})`);
+    if (index.length === 0) throw new Error(`Delta returned no index candles for ${underlying} (${indexSymbol})`);
+    underlyingCandles[underlying] = futures;
+    underlyingCandles[settlementSeries(underlying)] = index;
   }));
 
   const spotRanges = new Map<string, { low: number; high: number }>();
@@ -360,6 +370,7 @@ export async function downloadDeltaIndiaOptions(options: DeltaDownloadOptions): 
     optionCandles,
     ...(options.includeMarkPrice ? { markCandles } : {}),
     underlyingCandles,
+    underlyingPrice: "futures",
     dataQuality: {
       missingMinuteCount,
       notes: qualityNotes({
@@ -385,6 +396,7 @@ export async function downloadDeltaIndiaOptionsToDirectory(
   const client = new DeltaIndiaDataClient(options.baseUrl, options.fetcher, concurrency);
   const underlyings = [...new Set(options.underlyings.map((item) => item.toUpperCase()))];
   const indexSymbols = { ...defaultIndexSymbols(), ...options.indexSymbols };
+  const futuresSymbols = { ...defaultFuturesSymbols(), ...options.futuresSymbols };
   const progress = options.onProgress ?? (() => undefined);
   const outDir = options.outDir;
 
@@ -401,21 +413,25 @@ export async function downloadDeltaIndiaOptionsToDirectory(
       return parsed.expiryAt >= options.startAt && (createdAt === undefined || createdAt <= options.endAt);
     });
 
-  progress(`Found ${products.length} option products. Downloading underlying index candles…`);
+  progress(`Found ${products.length} option products. Downloading futures and settlement index candles…`);
   const packedUnderlying: Record<string, PackedCandleSeries> = {};
   const underlyingCandles: Record<string, Candle[]> = {};
   let underlyingCandleCount = 0;
   await Promise.all(underlyings.map(async (underlying) => {
     const indexSymbol = indexSymbols[underlying];
     if (!indexSymbol) throw new Error(`No Delta index symbol known for ${underlying}; pass --index-symbols ${underlying}:.DE...`);
-    const packed = await client.getPackedCandles(indexSymbol, options.startAt, options.endAt);
-    if (!packedLength(packed)) {
-      throw new Error(`Delta returned no index candles for ${underlying} (${indexSymbol})`);
+    const futuresSymbol = futuresSymbols[underlying];
+    if (!futuresSymbol) throw new Error(`No Delta futures symbol known for ${underlying}`);
+    for (const [name, deltaSymbol] of [[underlying, futuresSymbol], [settlementSeries(underlying), indexSymbol]] as const) {
+      const packed = await client.getPackedCandles(deltaSymbol, options.startAt, options.endAt);
+      if (!packedLength(packed)) {
+        throw new Error(`Delta returned no candles for ${underlying} (${deltaSymbol})`);
+      }
+      packedUnderlying[name] = packed;
+      underlyingCandles[name] = unpackAll(packed);
+      underlyingCandleCount += packedLength(packed);
+      await writePackedSeries(outDir, "underlying", name, packed);
     }
-    packedUnderlying[underlying] = packed;
-    underlyingCandles[underlying] = unpackAll(packed);
-    underlyingCandleCount += packedLength(packed);
-    await writePackedSeries(outDir, "underlying", underlying, packed);
   }));
 
   const spotRanges = new Map<string, { low: number; high: number }>();
@@ -513,7 +529,8 @@ export async function downloadDeltaIndiaOptionsToDirectory(
     instruments: selected,
     optionSymbols,
     markSymbols,
-    underlyingSymbols: underlyings,
+    underlyingSymbols: Object.keys(packedUnderlying).sort(),
+    underlyingPrice: "futures",
     optionCandleCount,
     markCandleCount,
     underlyingCandleCount,
@@ -552,7 +569,7 @@ function qualityNotes(input: {
       : "No symbol cap was applied; every expiry in the window is included.",
     "Far OTM/ITM strikes outside that per-expiry chain are omitted because they are not required for ATM/OTM/straddle/strangle selection.",
     `${input.noDataSymbols.length} selected contracts returned no traded-price candles${input.noDataSymbols.length ? `: ${input.noDataSymbols.slice(0, 30).join(", ")}` : ""}.`,
-    "Historical index candles use the Delta index symbols configured for each underlying (BTC defaults to .DEXBTUSD).",
+    "Strikes, conditions, fees and margin use futures candles (BTC: BTCUSD perpetual). Expiry settlement uses the index (.DEXBTUSD).",
     "Missing option minutes are not forward-filled in the source dataset; the engine carries the last known close for MTM only and warns.",
     "Options with no candle at a required entry minute are rejected as a whole multi-leg package.",
   ];
@@ -804,6 +821,10 @@ function withinStrikeBand(
   if (bandPct === 0) return true;
   const range = ranges.get(underlying);
   return !range || (strike >= range.low * (1 - bandPct) && strike <= range.high * (1 + bandPct));
+}
+
+function defaultFuturesSymbols(): Record<string, string> {
+  return { BTC: "BTCUSD", ETH: "ETHUSD", SOL: "SOLUSD" };
 }
 
 function defaultIndexSymbols(): Record<string, string> {

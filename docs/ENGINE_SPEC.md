@@ -31,7 +31,7 @@ All timestamps are UTC epoch milliseconds. Rule schedules specify an IANA timezo
 
 ## Per-minute processing order
 
-1. Load the underlying-index candle for the current timestamp.
+1. Load the futures candle for the current timestamp. Strikes, conditions, fees and margin use futures; expiry settlement uses the index.
 2. Settle positions whose contract expiry timestamp has been reached, using exchange settlement price or explicit TWAP reconstruction.
 3. Execute previously queued actions due at this timestamp.
 4. Evaluate local-time rules.
@@ -80,7 +80,7 @@ Delta India option fee base is the minimum of notional fee and premium cap, then
 
 ## Expiry settlement
 
-When option expiry is reached, an explicit product settlement price takes precedence. Otherwise, for Delta India style settlement, the simulator attempts to derive the underlying settlement reference from the 30 prior one-minute underlying-index closes. Call intrinsic is `max(TWAP - strike, 0)`; put intrinsic is `max(strike - TWAP, 0)`. Approximate reconstruction emits `APPROXIMATE_EXPIRY_TWAP`. If the underlying series is incomplete, the position is not assigned a fabricated settlement fill.
+When option expiry is reached, an explicit product settlement price takes precedence. Otherwise, for Delta India style settlement, the simulator attempts to derive the underlying settlement reference from the 30 prior one-minute underlying-index closes. Call intrinsic is `max(TWAP - strike, 0)`; put intrinsic is `max(strike - TWAP, 0)`. Approximate reconstruction emits `APPROXIMATE_EXPIRY_TWAP`. Up to 5 of the 30 minutes may be missing, in which case the available closes are averaged. With more missing, the position is not assigned a fabricated settlement fill.
 
 ## Margin
 

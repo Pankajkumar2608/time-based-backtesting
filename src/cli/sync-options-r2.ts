@@ -52,7 +52,9 @@ async function syncUnderlying(options: {
   const { underlying, startAt, endAt, cacheDir } = options;
   await mkdir(cacheDir, { recursive: true });
   const pulled = options.full ? false : await pullUnderlyingCache(underlying, cacheDir);
-  const existing = pulled ? await readManifest(cacheDir).catch(() => undefined) : undefined;
+  const cached = pulled ? await readManifest(cacheDir).catch(() => undefined) : undefined;
+  // Spot-based history cannot be extended with futures candles, so it is rebuilt.
+  const existing = cached?.underlyingPrice === "futures" ? cached : undefined;
   const fetchFrom = existing
     ? Math.max(startAt, (lastCachedTimestamp(existing) ?? startAt) - 2 * 60 * 60 * 1000)
     : startAt;
