@@ -166,6 +166,31 @@ test("a multi-leg package does not pair a call and put from different expiries",
   assert.ok(result.warnings.some((warning) => warning.code === "NO_COMMON_EXPIRY"));
 });
 
+test("1-OTM and 1-ITM count from ATM when spot sits just off the ATM strike", () => {
+  const strikes = [46200, 46400, 46600];
+  // Spot below and above the ATM strike (46400) must select the same contracts.
+  for (const spot of [46350, 46450]) {
+    for (const [kind, right, expected] of [["otm", "call", 46600], ["otm", "put", 46200], ["itm", "call", 46200], ["itm", "put", 46600]] as const) {
+      const options = strikes.map((strike) => instrument(`${right}-${strike}`, right, strike));
+      const dataset = baseDataset(Object.fromEntries(options.map((option) => [
+        option.symbol, Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 12)),
+      ])), options);
+      dataset.underlyingCandles.BTC = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, spot));
+      const strategy = baseStrategy();
+      strategy.rules = [{
+        id: "entry",
+        trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+        actions: [{ type: "open_position", groupId: "g", legs: [{
+          id: "leg", side: "sell", contracts: 1,
+          selector: { underlying: "BTC", right, expiry: { kind: "nearest" }, strike: { kind, steps: 1 } },
+        }] }],
+      }];
+      const result = new OptionsBacktester().run(dataset, strategy);
+      assert.equal(result.fills[0]?.symbol, `${right}-${expected}`, `${kind} ${right} at spot ${spot}`);
+    }
+  }
+});
+
 test("1-OTM miss names the loaded strikes and spot", () => {
   const call = instrument("C-BTC-90-181226", "call", 90);
   const dataset = baseDataset({

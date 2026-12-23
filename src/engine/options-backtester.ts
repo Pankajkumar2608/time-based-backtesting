@@ -548,16 +548,16 @@ export class OptionsBacktester {
       case "otm": {
         const steps = Math.max(1, strikeSelector.steps ?? 1);
         const ordered = selector.right === "call"
-          ? grid.filter((value) => value > spot).sort((a, b) => a - b)
-          : grid.filter((value) => value < spot).sort((a, b) => b - a);
+          ? grid.filter((value) => value > spot && value !== atmTarget).sort((a, b) => a - b)
+          : grid.filter((value) => value < spot && value !== atmTarget).sort((a, b) => b - a);
         strike = ordered[steps - 1];
         break;
       }
       case "itm": {
         const steps = Math.max(1, strikeSelector.steps ?? 1);
         const ordered = selector.right === "call"
-          ? grid.filter((value) => value < spot).sort((a, b) => b - a)
-          : grid.filter((value) => value > spot).sort((a, b) => a - b);
+          ? grid.filter((value) => value < spot && value !== atmTarget).sort((a, b) => b - a)
+          : grid.filter((value) => value > spot && value !== atmTarget).sort((a, b) => a - b);
         strike = ordered[steps - 1];
         break;
       }
