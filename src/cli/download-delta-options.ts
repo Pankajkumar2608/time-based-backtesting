@@ -11,7 +11,7 @@ async function main(): Promise<void> {
   const endAt = args.to ? zonedDateTimeToEpoch(addDays(String(args.to), 1), "00:00", "Asia/Kolkata") - 60_000 : now;
   const underlyings = String(args.underlyings ?? "BTC,ETH").split(",").map((value) => value.trim().toUpperCase()).filter(Boolean);
   const indexSymbols = parsePairs(String(args.indexSymbols ?? "BTC:.DEXBTUSD,ETH:.DEETHUSD,SOL:.DESOLUSD"));
-  const futuresSymbols = parsePairs(String(args.futuresSymbols ?? "BTC:BTCUSD,ETH:ETHUSD,SOL:SOLUSD"));
+  const futuresSymbols = parsePairs(String(args.futuresSymbols ?? "BTC:BTCUSD,ETH:ETHUSD,SOL:SOLUSD,XAUT:XAUTUSD"));
   const includeMarkPrice = !Boolean(args.noMark);
   const out = resolve(String(args.out ?? "data/datasets/delta-options-180d"));
 

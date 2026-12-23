@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { mkdir, readFile, readdir, stat as statAsync, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, stat as statAsync, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { MarketDataset, OptionInstrument } from "../domain/types";
 import { MarketDataBook } from "./market-data";
@@ -15,6 +15,8 @@ export interface DatasetManifest {
   timezone: string;
   generatedAt?: string;
   range: { startAt: number; endAt: number };
+  /** Earliest date the download asked for; history before range.startAt does not exist. */
+  requestedStartAt?: number;
   instruments: OptionInstrument[];
   dataQuality?: MarketDataset["dataQuality"];
   optionSymbols: string[];
@@ -39,7 +41,10 @@ export async function writePackedSeries(
 
 export async function writeDatasetManifest(dir: string, manifest: DatasetManifest): Promise<void> {
   await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, "manifest.json"), JSON.stringify(manifest), "utf8");
+  // Renamed into place so a backtest never reads a half-written file.
+  const path = join(dir, "manifest.json");
+  await writeFile(`${path}.tmp`, JSON.stringify(manifest), "utf8");
+  await rename(`${path}.tmp`, path);
 }
 
 export function isDatasetDirectory(path: string): boolean {

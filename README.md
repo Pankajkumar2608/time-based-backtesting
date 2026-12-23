@@ -68,19 +68,28 @@ curl -s http://127.0.0.1:3010/api/health
 
 Health should return `"ok": true`.
 
-### 4. Fill 180 days of BTC and ETH into R2
+### 4. Download the full history of BTC
 
-This downloads Delta history, writes parquet, and uploads to `tradzy-data`. Leave it in the background.
+This downloads everything since 2024-06-01 (when Delta India listed BTC options) to the server disk and copies it to R2. Leave it in the background. ETH and XAUT come later.
 
 ```bash
 cd /opt/options-backtester
+docker compose --profile jobs build
 docker compose --profile jobs run -d --name options-backfill options-backfill
 docker logs -f options-backfill
 ```
 
+Backtests read from the `options-data` volume on the server disk. Never run `docker compose down -v`, which deletes it.
+
+Daily update (`crontab -e`), which fetches only new and still-live contracts. `flock` stops two runs overlapping:
+
+```bash
+30 22 * * * cd /opt/options-backtester && flock -n /tmp/options-sync.lock docker compose --profile jobs run --rm options-backfill node --max-old-space-size=3072 dist/src/cli/sync-options-r2.js sync --underlyings BTC >> sync.log 2>&1
+```
+
 A backtest stays blocked until that underlying finishes: the downloader writes `manifest.json` only after every selected contract succeeds, then uploads to R2. Partial parquet on disk is not a finished dataset.
 
-If the log stops with `429 Too Many Requests`, rebuild with the rate-limit retry, then start the same backfill again. It keeps parquet already saved in `r2-cache/BTC` or `r2-cache/BTC.incoming`. Do not delete those folders.
+If the log stops with `429 Too Many Requests`, rebuild with the rate-limit retry, then start the same backfill again. It keeps parquet already saved in `r2-cache/BTC`. Do not delete that folder.
 
 If the log stops with `ENOSPC` or `No space left on device`, free Docker build cache first. Keep the parquet folders:
 
@@ -202,6 +211,45 @@ Then do the Nginx, Next.js env, and cron steps above. For cron on this path use:
 ```cron
 15 1 * * * cd /opt/options-backtester && /usr/bin/node dist/src/cli/sync-options-r2.js sync --underlyings BTC,ETH >> /opt/options-backtester/logs/sync.log 2>&1
 ```
+
+### Shared EC2 with traddzybackend (one server for both)
+
+Run this service and `traddzybackend` on one EC2. Use the **existing backend EC2** (the IP in `NEXT_PUBLIC_PYTHON_BACKEND_URL`), so the Next.js backend URL stays the same. Only the options DNS record moves.
+
+That host runs backend work only: Django (Firebase reads and writes, indicator backtests, optimizer, arbitrage page), Celery, Celery beat (nightly R2/Delta sync) and the Telegram link bot. Live trading (`live-orchestrator`, `delta-feed`) sits behind the `live` compose profile and does not start.
+
+| Service | Port | Exposed |
+|---------|------|---------|
+| Django `tradzy_web` | 8000 | public (Next.js calls it) |
+| options-backtester | 3010 | `127.0.0.1` only, through Nginx 443 |
+| Redis `tradzy_redis` | 6379 | `127.0.0.1` only |
+
+**Size:** 8 GB RAM. Options uses up to 3 GB of heap, and Celery is capped at 2 GB. Use at least 150 GB of disk: about 100 GB of options parquet plus the Nautilus image. On 4 GB, set `BACKTEST_CONCURRENCY: "1"` and add swap.
+
+1. In AWS, stop the backend instance, change its type to 8 GB, and start it again. Give it an Elastic IP, or its public IP changes on stop. Grow the EBS volume, then run `sudo growpart /dev/nvme0n1 1 && sudo resize2fs /dev/nvme0n1p1` (use `xfs_growfs /` on XFS). In the security group, open 80 and 443, and keep 6379 and 3010 closed.
+2. Update the backend and remove the live containers:
+
+   ```bash
+   cd ~/traddzybackend && git pull
+   docker rm -f tradzy_live_orchestrator tradzy_delta_feed 2>/dev/null
+   docker compose up -d
+   docker ps --format '{{.Names}}'   # redis, web, celery, celery_beat, arbitrage_scanner, telegram_bot
+   ```
+
+   If the backend runs under `supervisord.conf` instead of Docker, nothing changes there: it never started live trading.
+3. Install this service with steps 1–3 above. Copy `.env` from the old options server, with the same `OPTIONS_BACKTEST_INTERNAL_KEY`. Fill the data volume from R2 instead of downloading again from Delta:
+
+   ```bash
+   cd /opt/options-backtester && docker compose up -d --build
+   docker compose exec options-backtester node dist/src/cli/sync-options-r2.js pull --underlyings BTC
+   curl -s -H "X-Internal-Secret: $KEY" http://127.0.0.1:3010/api/status
+   ```
+
+4. Point the options DNS A record at this host. Then do step 5 (Nginx + certbot) here. Next.js env does not change if `OPTIONS_BACKTEST_API_URL` is that domain.
+5. Move the nightly cron line (step 4 / 7) to this host's crontab. Remove it from the old server.
+6. Run one options backtest and one indicator backtest from the app. Then stop the old options EC2, and terminate it a few days later. The parquet copy is already in R2.
+
+To run live trading on some other host later: `docker compose --profile live up -d`.
 
 ---
 

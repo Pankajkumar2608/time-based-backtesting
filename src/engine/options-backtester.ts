@@ -1384,7 +1384,7 @@ export class OptionsBacktester {
 
   private assumptions(dataset: MarketDataset, strategy: BacktestStrategy): string[] {
     const assumptions = [
-      "Clock times are Indian Standard Time. Delta India options cash-settle at 17:30 IST; there is no early exercise.",
+      "Clock times are Indian Standard Time. Delta India options cash-settle at 17:30 IST (XAUT at 21:30); there is no early exercise.",
       "Scheduled market orders fill at the opening price of the matching 1-minute candle plus configured adverse slippage and tick rounding.",
       "Intrabar stop/target ordering cannot be inferred from 1-minute OHLC; stop-first is the default conservative tie-breaker.",
       "Delta India options fee defaults: 0.010% of underlying notional, capped at 3.5% of premium, plus 18% GST.",

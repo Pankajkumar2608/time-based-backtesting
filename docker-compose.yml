@@ -2,13 +2,14 @@ services:
   options-backtester:
     build: .
     ports:
-      - "3010:3010"
+      - "127.0.0.1:3010:3010"
     env_file:
       - .env
     environment:
       PORT: "3010"
       DATA_DIR: /var/data/r2-cache
       RESULTS_DIR: /var/data/results
+      BACKTEST_CONCURRENCY: "2"
     volumes:
       - options-data:/var/data
     restart: unless-stopped
@@ -22,7 +23,7 @@ services:
       DATA_DIR: /var/data/r2-cache
     volumes:
       - options-data:/var/data
-    command: ["node", "--max-old-space-size=3072", "dist/src/cli/sync-options-r2.js", "backfill", "--days", "180", "--underlyings", "BTC,ETH"]
+    command: ["node", "--max-old-space-size=3072", "dist/src/cli/sync-options-r2.js", "backfill", "--underlyings", "BTC"]
 
 volumes:
   options-data:

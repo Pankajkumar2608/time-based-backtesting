@@ -43,7 +43,9 @@ const MAJOR_WARNINGS = new Set([
   "OPEN_POSITIONS_AT_DATA_END",
 ]);
 const jobs = new Map();
-let running = false;
+const UNDERLYINGS = ["BTC", "ETH", "XAUT"];
+const CONCURRENCY = Math.max(1, Math.floor(Number(process.env.BACKTEST_CONCURRENCY) || 2));
+let running = 0;
 const queue = [];
 
 await mkdir(RESULTS_DIR, { recursive: true });
@@ -75,7 +77,7 @@ function authorized(req) {
 
 async function handleApi(req, res, url) {
   if (req.method === "GET" && url.pathname === "/api/status") {
-    return sendJson(res, 200, { datasets: await datasetStatus(), queue: queue.length, running });
+    return sendJson(res, 200, { datasets: await datasetStatus(), queue: queue.length, running: running > 0, activeJobs: running });
   }
 
   if (req.method === "POST" && url.pathname === "/api/backtest") {
@@ -87,8 +89,8 @@ async function handleApi(req, res, url) {
     if (!strategy || typeof strategy !== "object" || !Array.isArray(strategy.rules)) {
       return sendJson(res, 400, { error: "A strategy with rules[] is required." });
     }
-    if (!["BTC", "ETH"].includes(underlying)) {
-      return sendJson(res, 400, { error: "Underlying must be BTC or ETH." });
+    if (!UNDERLYINGS.includes(underlying)) {
+      return sendJson(res, 400, { error: "Underlying must be BTC, ETH or XAUT." });
     }
     const mismatched = legUnderlyings(strategy.rules).filter((item) => item !== underlying);
     if (mismatched.length) {
@@ -137,7 +139,7 @@ function pruneJobs() {
 
 async function datasetStatus() {
   const out = [];
-  for (const underlying of ["BTC", "ETH"]) {
+  for (const underlying of UNDERLYINGS) {
     const dir = path.join(DATA_DIR, underlying);
     try {
       const manifest = await readManifest(dir);
@@ -157,19 +159,20 @@ async function datasetStatus() {
 }
 
 function pump() {
-  if (running) return;
+  if (running >= CONCURRENCY) return;
   const jobId = queue.shift();
   if (!jobId) return;
   const job = jobs.get(jobId);
   if (!job) return pump();
-  running = true;
+  running += 1;
   job.status = "running";
   job.startedAt = Date.now();
   log("started", { jobId, underlying: job.underlying, waitMs: job.startedAt - job.createdAt });
   runJob(job).finally(() => {
-    running = false;
+    running -= 1;
     pump();
   });
+  pump();
 }
 
 async function runJob(job) {

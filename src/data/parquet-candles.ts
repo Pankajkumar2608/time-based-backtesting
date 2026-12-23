@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
@@ -41,7 +41,8 @@ export async function writeParquetSeries(path: string, series: PackedCandleSerie
   ];
   if (series.v) columnData.push({ name: "volume", data: Array.from(series.v), type: "DOUBLE" });
   const buffer = parquetWriteBuffer({ columnData, codec: "SNAPPY" });
-  await writeFile(path, Buffer.from(buffer));
+  await writeFile(`${path}.tmp`, Buffer.from(buffer));
+  await rename(`${path}.tmp`, path);
 }
 
 let parquetWorker: Worker | undefined;

@@ -133,6 +133,7 @@ export function parseDeltaOptionSymbol(symbol: string): {
     underlying: match[2]!,
     right: match[1] === "C" ? "call" : "put",
     strike: Number(match[3]!),
-    expiryAt: zonedDateTimeToEpoch(date, "17:30", "Asia/Kolkata"),
+    // Gold options settle at 21:30 IST; BTC and ETH at 17:30.
+    expiryAt: zonedDateTimeToEpoch(date, match[2] === "XAUT" ? "21:30" : "17:30", "Asia/Kolkata"),
   };
 }

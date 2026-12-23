@@ -1,10 +1,10 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Candle, MarketDataset, OptionInstrument } from "../domain/types";
-import { writeDatasetManifest, writePackedSeries, type DatasetManifest } from "../data/dataset-store";
+import { readManifest, writeDatasetManifest, writePackedSeries, type DatasetManifest } from "../data/dataset-store";
 import { packCandleObjects, packedLength, packedMissingMinutes, unpackAll, type PackedCandleSeries } from "../data/packed-candles";
 import { parquetFileName, readParquetSeries } from "../data/parquet-candles";
-import { lastTimestamp } from "../data/series-merge";
+import { lastTimestamp, mergePackedSeries } from "../data/series-merge";
 import { settlementSeries } from "../data/series-names";
 import { parseDeltaOptionSymbol } from "../utils/time";
 
@@ -45,6 +45,8 @@ export interface DeltaDirectoryDownload {
   markCandleCount: number;
   underlyingCandleCount: number;
   notes: string[];
+  /** Files written by this run, relative to outDir (manifest excluded). */
+  changedFiles: string[];
 }
 
 export const DEFAULT_CHAIN_STEPS = 6;
@@ -163,6 +165,12 @@ export class DeltaIndiaDataClient {
       after = next;
     }
     return products;
+  }
+
+  /** The index a futures contract settles against, as listed by Delta. */
+  async getIndexSymbol(futuresSymbol: string): Promise<string | undefined> {
+    const response = await this.get<DeltaEnvelope<{ spot_index?: { symbol?: string } }>>(`/v2/products/${encodeURIComponent(futuresSymbol)}`);
+    return response.result?.spot_index?.symbol;
   }
 
   async getCandles(symbol: string, startAt: number, endAt: number): Promise<Candle[]> {
@@ -293,10 +301,10 @@ export async function downloadDeltaIndiaOptions(options: DeltaDownloadOptions): 
   progress(`Found ${products.length} option products. Downloading futures and settlement index candles…`);
   const underlyingCandles: Record<string, Candle[]> = {};
   await Promise.all(underlyings.map(async (underlying) => {
-    const indexSymbol = indexSymbols[underlying];
-    if (!indexSymbol) throw new Error(`No Delta index symbol known for ${underlying}; pass --index-symbols ${underlying}:.DE...`);
     const futuresSymbol = futuresSymbols[underlying];
     if (!futuresSymbol) throw new Error(`No Delta futures symbol known for ${underlying}`);
+    const indexSymbol = indexSymbols[underlying] ?? await client.getIndexSymbol(futuresSymbol);
+    if (!indexSymbol) throw new Error(`No Delta index symbol known for ${underlying}; pass --index-symbols ${underlying}:.DE...`);
     const [futures, index] = await Promise.all([
       client.getCandles(futuresSymbol, options.startAt, options.endAt),
       client.getCandles(indexSymbol, options.startAt, options.endAt),
@@ -399,10 +407,22 @@ export async function downloadDeltaIndiaOptionsToDirectory(
   const futuresSymbols = { ...defaultFuturesSymbols(), ...options.futuresSymbols };
   const progress = options.onProgress ?? (() => undefined);
   const outDir = options.outDir;
+  const saved = await readManifest(outDir).catch(() => undefined);
+  const previous = saved?.underlyingPrice === "futures" ? saved : undefined;
+  // Everything that expired before this point is already on disk and is never fetched again.
+  const coveredUntil = previous && (previous.requestedStartAt ?? previous.range.startAt) <= options.startAt
+    ? previous.range.endAt
+    : undefined;
+  const productsFrom = coveredUntil === undefined ? options.startAt : Math.max(options.startAt, coveredUntil - 60 * MINUTE_MS);
+  const changedFiles: string[] = [];
+  const save = async (kind: "underlying" | "option" | "mark", symbol: string, series: PackedCandleSeries) => {
+    await writePackedSeries(outDir, kind, symbol, series);
+    changedFiles.push(`candles/${kind}/${parquetFileName(symbol)}`);
+  };
 
   progress(`Fetching Delta India option product catalogue for ${underlyings.join(", ")}…`);
   const rawProducts = await client.getOptionProducts(underlyings, {
-    startAt: options.startAt,
+    startAt: productsFrom,
     onProgress: progress,
   });
   const products = rawProducts
@@ -410,7 +430,7 @@ export async function downloadDeltaIndiaOptionsToDirectory(
     .filter((item): item is { raw: ProductRecord; parsed: NonNullable<ReturnType<typeof parseDeltaOptionSymbol>> } => item.parsed !== null)
     .filter(({ raw, parsed }) => {
       const createdAt = parseTimestamp(raw.launch_time ?? raw.created_at);
-      return parsed.expiryAt >= options.startAt && (createdAt === undefined || createdAt <= options.endAt);
+      return parsed.expiryAt >= productsFrom && (createdAt === undefined || createdAt <= options.endAt);
     });
 
   progress(`Found ${products.length} option products. Downloading futures and settlement index candles…`);
@@ -418,19 +438,32 @@ export async function downloadDeltaIndiaOptionsToDirectory(
   const underlyingCandles: Record<string, Candle[]> = {};
   let underlyingCandleCount = 0;
   await Promise.all(underlyings.map(async (underlying) => {
-    const indexSymbol = indexSymbols[underlying];
-    if (!indexSymbol) throw new Error(`No Delta index symbol known for ${underlying}; pass --index-symbols ${underlying}:.DE...`);
     const futuresSymbol = futuresSymbols[underlying];
     if (!futuresSymbol) throw new Error(`No Delta futures symbol known for ${underlying}`);
+    const indexSymbol = indexSymbols[underlying] ?? await client.getIndexSymbol(futuresSymbol);
+    if (!indexSymbol) throw new Error(`No Delta index symbol known for ${underlying}; pass --index-symbols ${underlying}:.DE...`);
+    // Without the index file, a saved futures file may be old spot data.
+    const hasSettlement = existsSync(join(outDir, "candles", "underlying", parquetFileName(settlementSeries(underlying))));
     for (const [name, deltaSymbol] of [[underlying, futuresSymbol], [settlementSeries(underlying), indexSymbol]] as const) {
-      const packed = await client.getPackedCandles(deltaSymbol, options.startAt, options.endAt);
-      if (!packedLength(packed)) {
+      const cached = hasSettlement ? await readExistingSeries(outDir, "underlying", name) : undefined;
+      let packed = cached;
+      if (!cached || !packedLength(cached)) {
+        packed = await client.getPackedCandles(deltaSymbol, options.startAt, options.endAt);
+      } else {
+        if (coveredUntil === undefined && cached.t[0]! > options.startAt) {
+          const older = await client.getPackedCandles(deltaSymbol, options.startAt, cached.t[0]! - MINUTE_MS);
+          packed = mergePackedSeries(older, cached);
+        }
+        const from = Math.max(options.startAt, lastTimestamp(cached)! - 120 * MINUTE_MS);
+        packed = mergePackedSeries(packed, await client.getPackedCandles(deltaSymbol, from, options.endAt));
+      }
+      if (!packed || !packedLength(packed)) {
         throw new Error(`Delta returned no candles for ${underlying} (${deltaSymbol})`);
       }
       packedUnderlying[name] = packed;
       underlyingCandles[name] = unpackAll(packed);
       underlyingCandleCount += packedLength(packed);
-      await writePackedSeries(outDir, "underlying", name, packed);
+      await save("underlying", name, packed);
     }
   }));
 
@@ -449,7 +482,7 @@ export async function downloadDeltaIndiaOptionsToDirectory(
   const maxSymbols = options.maxSymbols ?? 0;
   const chainSteps = options.chainSteps ?? DEFAULT_CHAIN_STEPS;
   const selected = selectSpreadInstruments(instruments, maxSymbols, underlyingCandles, chainSteps);
-  if (!selected.length) throw new Error("No option products remain after the underlying, date and strike filters");
+  if (!selected.length && !previous) throw new Error("No option products remain after the underlying, date and strike filters");
   const selectedExpiries = new Set(selected.map((instrument) => instrument.expiryAt)).size;
   const listedExpiries = new Set(instruments.map((instrument) => instrument.expiryAt)).size;
   progress(
@@ -458,12 +491,14 @@ export async function downloadDeltaIndiaOptionsToDirectory(
 
   for (const underlying of underlyings) underlyingCandles[underlying] = [];
 
-  const optionSymbols: string[] = [];
-  const markSymbols: string[] = [];
+  const optionSymbols = new Set(previous?.optionSymbols ?? []);
+  const markSymbols = new Set(previous?.markSymbols ?? []);
+  const hadOption = new Set(previous?.optionSymbols ?? []);
+  const hadMark = new Set(previous?.markSymbols ?? []);
   const noDataSymbols: string[] = [];
-  const missingMinuteCount: Record<string, number> = {};
-  let optionCandleCount = 0;
-  let markCandleCount = 0;
+  const missingMinuteCount: Record<string, number> = { ...previous?.dataQuality?.missingMinuteCount };
+  let optionCandleCount = previous?.optionCandleCount ?? 0;
+  let markCandleCount = previous?.markCandleCount ?? 0;
   for (const [symbol, packed] of Object.entries(packedUnderlying)) {
     const missing = packedMissingMinutes(packed);
     if (missing > 0) missingMinuteCount[symbol] = missing;
@@ -489,22 +524,22 @@ export async function downloadDeltaIndiaOptionsToDirectory(
         ? cachedMark
         : await client.getPackedCandles(`MARK:${instrument.symbol}`, instrumentStart, instrumentEnd);
     if (packedLength(traded)) {
-      if (!optionReady) await writePackedSeries(outDir, "option", instrument.symbol, traded);
-      optionSymbols.push(instrument.symbol);
-      optionCandleCount += packedLength(traded);
+      if (!optionReady) await save("option", instrument.symbol, traded);
+      optionSymbols.add(instrument.symbol);
+      optionCandleCount += packedLength(traded) - (hadOption.has(instrument.symbol) ? cachedOption?.t.length ?? 0 : 0);
       const missing = packedMissingMinutes(traded);
       if (missing > 0) missingMinuteCount[instrument.symbol] = missing;
     } else {
       noDataSymbols.push(instrument.symbol);
     }
     if (packedLength(marks)) {
-      if (!markReady) await writePackedSeries(outDir, "mark", instrument.symbol, marks);
-      markSymbols.push(instrument.symbol);
-      markCandleCount += packedLength(marks);
+      if (!markReady) await save("mark", instrument.symbol, marks);
+      markSymbols.add(instrument.symbol);
+      markCandleCount += packedLength(marks) - (hadMark.has(instrument.symbol) ? cachedMark?.t.length ?? 0 : 0);
     }
     completed += 1;
     if (completed === 1 || completed % 25 === 0 || completed === selected.length) {
-      progress(`Downloaded ${completed}/${selected.length} option contracts (${optionCandleCount.toLocaleString()} bars written)…`);
+      progress(`Downloaded ${completed}/${selected.length} option contracts (${optionCandleCount.toLocaleString()} bars stored)…`);
     }
   });
 
@@ -519,16 +554,24 @@ export async function downloadDeltaIndiaOptionsToDirectory(
     maxSymbols,
     noDataSymbols,
   });
+  const bySymbol = new Map((previous?.instruments ?? []).map((item) => [item.symbol, item]));
+  for (const item of selected) bySymbol.set(item.symbol, item);
+  const allInstruments = [...bySymbol.values()].sort((a, b) => a.expiryAt - b.expiryAt || a.strike - b.strike || a.right.localeCompare(b.right));
   const manifest: DatasetManifest = {
     source: "delta",
     exchange: "delta-india",
     resolution: "1m",
     timezone: IST,
     generatedAt: new Date().toISOString(),
-    range: { startAt: options.startAt, endAt: options.endAt },
-    instruments: selected,
-    optionSymbols,
-    markSymbols,
+    // Starts at the first candle that exists, which can be later than the date asked for.
+    range: {
+      startAt: Math.min(...Object.values(packedUnderlying).map((series) => series.t[0]!)),
+      endAt: options.endAt,
+    },
+    requestedStartAt: coveredUntil === undefined ? options.startAt : previous!.requestedStartAt ?? previous!.range.startAt,
+    instruments: allInstruments,
+    optionSymbols: [...optionSymbols].sort(),
+    markSymbols: [...markSymbols].sort(),
     underlyingSymbols: Object.keys(packedUnderlying).sort(),
     underlyingPrice: "futures",
     optionCandleCount,
@@ -536,13 +579,12 @@ export async function downloadDeltaIndiaOptionsToDirectory(
     underlyingCandleCount,
     dataQuality: { missingMinuteCount, notes },
   };
-  optionSymbols.sort();
-  markSymbols.sort();
   await writeDatasetManifest(outDir, manifest);
-  progress(`Download complete: ${selected.length} contracts, ${optionCandleCount.toLocaleString()} option bars.`);
+  progress(`Download complete: ${selected.length} contracts fetched or checked, ${optionCandleCount.toLocaleString()} option bars.`);
   return {
     outDir,
-    instruments: selected,
+    changedFiles,
+    instruments: allInstruments,
     optionCandleCount,
     markCandleCount,
     underlyingCandleCount,
@@ -746,8 +788,17 @@ function groupByExpiry(instruments: OptionInstrument[]): OptionInstrument[][] {
 function candleRange(candles: Candle[], startAt: number, endAt: number): { low: number; high: number } | undefined {
   let low = Number.POSITIVE_INFINITY;
   let high = Number.NEGATIVE_INFINITY;
-  for (const candle of candles) {
-    if (candle.timestamp < startAt || candle.timestamp > endAt) continue;
+  // Candles are sorted; jump to the first one in range so years of history stay fast.
+  let first = 0;
+  let last = candles.length;
+  while (first < last) {
+    const mid = (first + last) >>> 1;
+    if (candles[mid]!.timestamp < startAt) first = mid + 1;
+    else last = mid;
+  }
+  for (let index = first; index < candles.length; index += 1) {
+    const candle = candles[index]!;
+    if (candle.timestamp > endAt) break;
     low = Math.min(low, candle.low);
     high = Math.max(high, candle.high);
   }
@@ -824,7 +875,7 @@ function withinStrikeBand(
 }
 
 function defaultFuturesSymbols(): Record<string, string> {
-  return { BTC: "BTCUSD", ETH: "ETHUSD", SOL: "SOLUSD" };
+  return { BTC: "BTCUSD", ETH: "ETHUSD", SOL: "SOLUSD", XAUT: "XAUTUSD" };
 }
 
 function defaultIndexSymbols(): Record<string, string> {
@@ -864,7 +915,7 @@ function retryWaitMs(response: Response, body: string): number | undefined {
 
 async function readExistingSeries(
   outDir: string,
-  kind: "option" | "mark",
+  kind: "underlying" | "option" | "mark",
   symbol: string,
 ): Promise<PackedCandleSeries | undefined> {
   const path = join(outDir, "candles", kind, parquetFileName(symbol));
