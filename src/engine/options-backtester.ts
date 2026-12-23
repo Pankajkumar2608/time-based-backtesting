@@ -503,17 +503,17 @@ export class OptionsBacktester {
       ? lockedExpiryAt
       : this.pickExpiry(
         expirySelector,
-        this.quotedExpiries(leg, timestamp, market, strategy),
+        this.liveExpiries(leg, timestamp, market),
         timestamp,
         strategy,
       );
     if (expiryAt === undefined) return undefined;
-    const expiryCandidates = this.quotedCandidates(leg, timestamp, market, strategy, expiryAt);
-    if (!expiryCandidates.length) return undefined;
+    const listed = this.listedCandidates(leg, timestamp, market, expiryAt);
+    if (!listed.length) return undefined;
     const strikeSelector = selector.strike;
     if (strikeSelector.kind === "premium") {
       const targetPremium = strikeSelector.target;
-      const ranked = expiryCandidates
+      const ranked = listed
         .map((instrument) => ({
           instrument,
           candle: market.candle("traded", instrument.symbol, timestamp)
@@ -530,18 +530,18 @@ export class OptionsBacktester {
         && Math.abs(best.candle.open - targetPremium) > strikeSelector.maxDifference) return undefined;
       return best.instrument;
     }
-    const strikes = expiryCandidates
+    const strikes = listed
       .map((instrument) => instrument.strike)
       .filter((strike, index, all) => all.indexOf(strike) === index)
       .sort((a, b) => a - b);
     if (!strikes.length) return undefined;
 
     let strike: number | undefined;
-    const nearestIndex = strikes.reduce((best, value, index) =>
-      Math.abs(value - spot) < Math.abs(strikes[best]! - spot) ? index : best, 0);
+    const atmStrike = this.nearestListedStrike(strikes, spot);
+    const nearestIndex = atmStrike === undefined ? 0 : strikes.indexOf(atmStrike);
     switch (strikeSelector.kind) {
       case "atm":
-        strike = strikes[nearestIndex];
+        strike = atmStrike;
         break;
       case "otm": {
         const steps = Math.max(1, strikeSelector.steps ?? 1);
@@ -569,7 +569,33 @@ export class OptionsBacktester {
         break;
     }
     if (strike === undefined) return undefined;
-    return expiryCandidates.find((instrument) => instrument.strike === strike);
+    const chosen = listed.find((instrument) => instrument.strike === strike);
+    if (!chosen || !this.isQuoted(chosen, timestamp, market, allowMarkFallback)) return undefined;
+    return chosen;
+  }
+
+  private listedCandidates(
+    leg: OptionLegDefinition,
+    timestamp: number,
+    market: MarketDataBook,
+    expiryAt?: number,
+  ): OptionInstrument[] {
+    return market.instrumentsFor(leg.selector.underlying, leg.selector.right)
+      .filter((instrument) =>
+        instrument.expiryAt > timestamp
+        && (instrument.launchTime ?? 0) <= timestamp
+        && (expiryAt === undefined || instrument.expiryAt === expiryAt)
+      );
+  }
+
+  private nearestListedStrike(strikes: number[], spot: number): number | undefined {
+    if (!strikes.length) return undefined;
+    return strikes.reduce((best, value) => {
+      const delta = Math.abs(value - spot) - Math.abs(best - spot);
+      if (delta < 0) return value;
+      if (delta > 0) return best;
+      return Math.max(best, value);
+    });
   }
 
   private quotedCandidates(
@@ -668,15 +694,21 @@ export class OptionsBacktester {
   ): number | undefined {
     const liveByLeg = legs.map((leg) => new Set(this.liveExpiries(leg, timestamp, market)));
     const live = [...(liveByLeg[0] ?? [])].filter((expiryAt) => liveByLeg.every((set) => set.has(expiryAt)));
-    const matching: number[] = [];
     const selector = legs[0]!.selector.expiry;
+    const canOpen = (expiryAt: number) =>
+      legs.every((leg, index) => this.selectInstrument(leg, timestamp, spots[index]!, market, strategy, expiryAt) !== undefined);
+    if (selector.kind === "nearest") {
+      const expiryAt = live[0];
+      return expiryAt !== undefined && canOpen(expiryAt) ? expiryAt : undefined;
+    }
+    if (selector.kind === "second_nearest") {
+      const expiryAt = live[1];
+      return expiryAt !== undefined && canOpen(expiryAt) ? expiryAt : undefined;
+    }
+    const matching: number[] = [];
     for (const expiryAt of live) {
-      if (!legs.every((leg, index) => this.selectInstrument(leg, timestamp, spots[index]!, market, strategy, expiryAt) !== undefined)) {
-        continue;
-      }
+      if (!canOpen(expiryAt)) continue;
       matching.push(expiryAt);
-      if (selector.kind === "nearest") return expiryAt;
-      if (selector.kind === "second_nearest" && matching.length === 2) return expiryAt;
       if (selector.kind === "exact" && localClockParts(expiryAt, strategy.timezone).date === selector.date) return expiryAt;
       if (selector.kind === "at_least_days" && expiryAt >= timestamp + selector.days * 86_400_000) return expiryAt;
     }
@@ -1234,8 +1266,9 @@ export class OptionsBacktester {
       contractMultiplier: instrument.contractMultiplier,
       liquidity,
       notionalFeeRate: (liquidity === "maker" ? activeFeeSchedule?.makerNotionalFeeRate : activeFeeSchedule?.takerNotionalFeeRate)
+        ?? strategy.feeModel?.notionalFeeRate
         ?? (liquidity === "maker" ? instrument.makerFeeRate : instrument.takerFeeRate)
-        ?? strategy.feeModel?.notionalFeeRate ?? 0.0001,
+        ?? 0.0001,
       premiumCapRate: activeFeeSchedule?.premiumCapRate ?? instrument.premiumFeeCapRate ?? strategy.feeModel?.premiumCapRate ?? 0.035,
       gstRate: activeFeeSchedule?.gstRate ?? strategy.feeModel?.gstRate ?? 0.18,
     });
@@ -1254,10 +1287,12 @@ export class OptionsBacktester {
 
   private applySlippage(price: number, tickSize: number, orderSide: "buy" | "sell", slippageBps: number): number {
     if (!Number.isFinite(slippageBps) || slippageBps < 0) throw new RangeError("slippageBps must be non-negative");
+    if (!Number.isFinite(tickSize) || tickSize <= 0) throw new RangeError("tickSize must be a positive number");
     const adjusted = price * (1 + (orderSide === "buy" ? 1 : -1) * slippageBps / 10_000);
     const ticks = adjusted / tickSize;
     const roundedTicks = orderSide === "buy" ? Math.ceil(ticks - 1e-10) : Math.floor(ticks + 1e-10);
-    return Math.max(tickSize, roundedTicks * tickSize);
+    const decimals = Math.max(0, Math.min(12, Math.ceil(-Math.log10(tickSize) - 1e-12)));
+    return Math.max(tickSize, Number((roundedTicks * tickSize).toFixed(decimals)));
   }
 
   private makeFill(

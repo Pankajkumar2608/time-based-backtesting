@@ -886,6 +886,98 @@ test("nearest expiry selection does not need a later expiry's candles", () => {
   assert.equal(result.fills[0]?.symbol, near.symbol);
 });
 
+test("ATM uses the nearest listed strike, not a farther contract that happened to trade", () => {
+  const lower = instrument("C-BTC-44200-181226", "call", 44_200);
+  const atm = instrument("C-BTC-44400-181226", "call", 44_400);
+  const dataset = baseDataset({
+    [lower.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 443.55)),
+    [atm.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 420.1)),
+  }, [lower, atm]);
+  dataset.underlyingCandles.BTC = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 44_355));
+  const strategy = baseStrategy();
+  strategy.execution = { ...strategy.execution, slippageBps: 3 };
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "atm", legs: [{
+      id: "call", side: "sell", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills[0]?.symbol, atm.symbol);
+  assert.equal(result.fills[0]?.price, 419.9);
+  assert.notEqual(result.fills[0]?.price, 442);
+  assert.notEqual(result.fills[0]?.price, 44_200);
+});
+
+test("ATM does not silently substitute a farther strike when the true ATM has no quote", () => {
+  const lower = instrument("C-BTC-44200-181226", "call", 44_200);
+  const atm = instrument("C-BTC-44400-181226", "call", 44_400);
+  const dataset = baseDataset({
+    [lower.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 443.55)),
+  }, [lower, atm]);
+  dataset.underlyingCandles.BTC = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 44_355));
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "atm", legs: [{
+      id: "call", side: "sell", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills.length, 0);
+  assert.ok(result.warnings.some((warning) => warning.code === "NO_MATCHING_OPTION"));
+});
+
+test("equal-distance ATM tie picks the higher listed strike instead of flooring", () => {
+  const lower = instrument("C-BTC-44200-181226", "call", 44_200);
+  const upper = instrument("C-BTC-44400-181226", "call", 44_400);
+  const dataset = baseDataset({
+    [lower.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 10)),
+    [upper.symbol]: Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 10)),
+  }, [lower, upper]);
+  dataset.underlyingCandles.BTC = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 44_300));
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "atm", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills[0]?.symbol, upper.symbol);
+});
+
+test("Delta 0.001 BTC lots charge the published notional fee, not a 1.0 multiplier", () => {
+  const call: OptionInstrument = { ...instrument("C-BTC-44400-181226", "call", 44_400), contractMultiplier: 0.001, tickSize: 0.1 };
+  const bars = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, i < 5 ? 400 : 350));
+  const dataset = baseDataset({ [call.symbol]: bars }, [call]);
+  dataset.underlyingCandles.BTC = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 90_000));
+  const strategy = baseStrategy(t0, t0 + 9 * 60_000);
+  strategy.feeModel = { notionalFeeRate: 0.0001, premiumCapRate: 0.035, gstRate: 0.18 };
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "lot", legs: [{
+      id: "call", side: "buy", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }, {
+    id: "exit",
+    trigger: { type: "time", at: "09:05", timezone: TZ, frequency: "once" },
+    actions: [{ type: "close_position", groupId: "lot" }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.trades[0]?.symbol, call.symbol);
+  assert.ok(Math.abs(result.trades[0]!.grossPnl + 0.05) < 1e-12);
+  assert.ok(Math.abs(result.totalFees - 0.02124) < 1e-9);
+});
+
 test("idle minutes between daily time rules still allow the next day's entry", () => {
   const day2 = t0 + 24 * 60 * 60_000;
   const call = instrument("C-BTC-100-181226", "call", 100);

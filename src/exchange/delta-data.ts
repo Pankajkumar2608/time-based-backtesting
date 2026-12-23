@@ -457,15 +457,17 @@ export async function downloadDeltaIndiaOptionsToDirectory(
     const instrumentStart = Math.max(options.startAt, instrument.launchTime ?? options.startAt);
     const instrumentEnd = Math.min(options.endAt, instrument.expiryAt);
     const cachedOption = await readExistingSeries(outDir, "option", instrument.symbol);
-    const cachedMark = options.includeMarkPrice ? await readExistingSeries(outDir, "mark", instrument.symbol) : packCandleObjects([]);
-    const [traded, marks] = cachedOption && cachedMark
-      ? [cachedOption, cachedMark]
-      : await Promise.all([
-        client.getPackedCandles(instrument.symbol, instrumentStart, instrumentEnd),
-        options.includeMarkPrice
-          ? client.getPackedCandles(`MARK:${instrument.symbol}`, instrumentStart, instrumentEnd)
-          : Promise.resolve(packCandleObjects([])),
-      ]);
+    const cachedMark = options.includeMarkPrice ? await readExistingSeries(outDir, "mark", instrument.symbol) : undefined;
+    const optionReady = cachedOption !== undefined && packedLength(cachedOption) > 0;
+    const markReady = !options.includeMarkPrice || (cachedMark !== undefined && packedLength(cachedMark) > 0);
+    const traded = optionReady
+      ? cachedOption
+      : await client.getPackedCandles(instrument.symbol, instrumentStart, instrumentEnd);
+    const marks = !options.includeMarkPrice
+      ? packCandleObjects([])
+      : markReady
+        ? cachedMark!
+        : await client.getPackedCandles(`MARK:${instrument.symbol}`, instrumentStart, instrumentEnd);
     if (packedLength(traded)) {
       if (!cachedOption) await writePackedSeries(outDir, "option", instrument.symbol, traded);
       optionSymbols.push(instrument.symbol);

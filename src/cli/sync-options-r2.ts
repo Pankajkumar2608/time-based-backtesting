@@ -74,7 +74,7 @@ async function syncUnderlying(options: {
     strikeBandPct: 0.2,
     chainSteps: 6,
     maxSymbols: 0,
-    concurrency: 8,
+    concurrency: 16,
     outDir: downloadDir,
     onProgress: (message) => console.log(`[${underlying}] ${message}`),
   });
