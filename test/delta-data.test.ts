@@ -59,6 +59,7 @@ test("directory download resumes contracts already saved as parquet", async () =
           maintenance_margin: "0.25",
           maker_commission_rate: "0.0001",
           taker_commission_rate: "0.0001",
+          product_specs: { premium_commission_rate: 0.035 },
           quoting_asset: { symbol: "USD" },
           settling_asset: { symbol: "USD" },
         }],
@@ -258,6 +259,7 @@ test("full Delta download maps option metadata and fetches traded, mark and unde
           maintenance_margin: "0.25",
           maker_commission_rate: "0.0001",
           taker_commission_rate: "0.0001",
+          product_specs: { premium_commission_rate: 0.035 },
           quoting_asset: { symbol: "USD" },
           settling_asset: { symbol: "USD" }
         }],
@@ -291,6 +293,7 @@ test("full Delta download maps option metadata and fetches traded, mark and unde
 
   assert.equal(dataset.instruments.length, 1);
   assert.equal(dataset.instruments[0]?.contractMultiplier, 0.001);
+  assert.equal(dataset.instruments[0]?.premiumFeeCapRate, 0.035);
   assert.equal(dataset.instruments[0]?.tickSize, 0.1);
   assert.equal(dataset.instruments[0]?.initialMarginRate, 0.005);
   assert.equal(dataset.instruments[0]?.maintenanceMarginRate, 0.0025);
@@ -324,6 +327,7 @@ test("directory download writes packed series and lazy-loads option candles", as
           maintenance_margin: "0.25",
           maker_commission_rate: "0.0001",
           taker_commission_rate: "0.0001",
+          product_specs: { premium_commission_rate: 0.035 },
           quoting_asset: { symbol: "USD" },
           settling_asset: { symbol: "USD" },
         }],

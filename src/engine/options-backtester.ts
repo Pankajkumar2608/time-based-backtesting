@@ -83,9 +83,6 @@ interface SimulationState {
 }
 
 export class OptionsBacktester {
-  private quotedCache = new Map<string, OptionInstrument[]>();
-  private quotedCacheTimestamp = Number.NaN;
-
   run(dataset: MarketDataset | MarketDataBook, strategy: BacktestStrategy): BacktestResult {
     validateStrategy(strategy);
     const market = dataset instanceof MarketDataBook ? dataset : new MarketDataBook(dataset);
@@ -598,45 +595,6 @@ export class OptionsBacktester {
     });
   }
 
-  private quotedCandidates(
-    leg: OptionLegDefinition,
-    timestamp: number,
-    market: MarketDataBook,
-    strategy: BacktestStrategy,
-    expiryAt?: number,
-  ): OptionInstrument[] {
-    const allowMarkFallback = strategy.execution?.missingOptionCandle === "carry_last_mark_and_warn";
-    if (timestamp !== this.quotedCacheTimestamp) {
-      this.quotedCache.clear();
-      this.quotedCacheTimestamp = timestamp;
-    }
-    const cacheKey = `${leg.selector.underlying}\0${leg.selector.right}\0${allowMarkFallback ? 1 : 0}\0${expiryAt ?? "*"}`;
-    const cached = this.quotedCache.get(cacheKey);
-    if (cached) return cached;
-    const quoted = market.instrumentsFor(leg.selector.underlying, leg.selector.right)
-      .filter((instrument) =>
-        instrument.expiryAt > timestamp
-        && (instrument.launchTime ?? 0) <= timestamp
-        && (expiryAt === undefined || instrument.expiryAt === expiryAt)
-      )
-      .filter((instrument) => this.isQuoted(instrument, timestamp, market, allowMarkFallback));
-    this.quotedCache.set(cacheKey, quoted);
-    return quoted;
-  }
-
-  private quotedExpiries(
-    leg: OptionLegDefinition,
-    timestamp: number,
-    market: MarketDataBook,
-    strategy: BacktestStrategy,
-  ): number[] {
-    const expiries: number[] = [];
-    for (const expiryAt of this.liveExpiries(leg, timestamp, market)) {
-      if (this.quotedCandidates(leg, timestamp, market, strategy, expiryAt).length) expiries.push(expiryAt);
-    }
-    return expiries;
-  }
-
   private liveExpiries(leg: OptionLegDefinition, timestamp: number, market: MarketDataBook): number[] {
     const expiries: number[] = [];
     for (const instrument of market.instrumentsFor(leg.selector.underlying, leg.selector.right)) {
@@ -654,8 +612,9 @@ export class OptionsBacktester {
   ): boolean {
     if (market.hasCandle("traded", instrument.symbol, timestamp)) return true;
     if (!allowMarkFallback) return false;
-    return market.hasCandle("mark", instrument.symbol, timestamp)
-      || market.candleAtOrBefore("mark", instrument.symbol, timestamp) !== undefined;
+    if (market.hasCandle("mark", instrument.symbol, timestamp)) return true;
+    const lastMark = market.lastTimestamp("mark", instrument.symbol);
+    return lastMark !== undefined && lastMark <= timestamp;
   }
 
   private pickExpiry(
@@ -727,22 +686,17 @@ export class OptionsBacktester {
     const { selector } = leg;
     const clock = localClockParts(timestamp, strategy.timezone);
     const when = `${clock.date} ${padClock(clock.hour)}:${padClock(clock.minute)}`;
-    const listed = market.instruments(selector.underlying)
-      .filter((instrument) => instrument.right === selector.right && instrument.expiryAt > timestamp);
-    const quoted = this.quotedCandidates(leg, timestamp, market, strategy);
+    const listed = this.listedCandidates(leg, timestamp, market);
     if (!listed.length) {
       return `No loaded ${selector.right} contract for ${selector.underlying} after ${when}; package ${groupId} was not opened.`;
     }
-    if (!quoted.length) {
-      return `No ${selector.right} for ${selector.underlying} had a usable candle at ${when}; ${listed.length} listed contract(s) had no quote. Package ${groupId} was not opened.`;
-    }
-    const expiryGroups = [...new Set(quoted.map((item) => item.expiryAt))].sort((a, b) => a - b);
+    const expiryGroups = this.liveExpiries(leg, timestamp, market);
     const expiryAt = lockedExpiryAt ?? this.pickExpiry(selector.expiry, expiryGroups, timestamp, strategy);
     if (expiryAt === undefined) {
-      return `No ${selector.expiry.kind} expiry among ${expiryGroups.length} quoted ${selector.right}(s) for ${selector.underlying} at ${when}; package ${groupId} was not opened.`;
+      return `No ${selector.expiry.kind} expiry among ${expiryGroups.length} listed ${selector.right}(s) for ${selector.underlying} at ${when}; package ${groupId} was not opened.`;
     }
     const expiryDate = localClockParts(expiryAt, strategy.timezone).date;
-    const strikes = [...new Set(quoted.filter((item) => item.expiryAt === expiryAt).map((item) => item.strike))]
+    const strikes = [...new Set(listed.filter((item) => item.expiryAt === expiryAt).map((item) => item.strike))]
       .sort((a, b) => a - b);
     const shown = strikes.length > 8 ? `${strikes.slice(0, 8).join(", ")}…` : strikes.join(", ");
     if (selector.strike.kind === "otm") {

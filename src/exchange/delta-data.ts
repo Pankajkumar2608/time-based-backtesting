@@ -583,6 +583,9 @@ function toInstrument(raw: ProductRecord, parsed: NonNullable<ReturnType<typeof 
     maintenanceMarginRate: percentToRate(raw.maintenance_margin),
     makerFeeRate: numeric(raw.maker_commission_rate) ?? 0.0001,
     takerFeeRate: numeric(raw.taker_commission_rate) ?? 0.0001,
+    premiumFeeCapRate: numeric(raw.product_specs && typeof raw.product_specs === "object"
+      ? (raw.product_specs as JsonObject).premium_commission_rate
+      : undefined),
   };
 }
 

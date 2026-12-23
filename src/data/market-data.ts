@@ -111,7 +111,8 @@ export class MarketDataBook {
   }
 
   async preloadRange(_startAt: number, _endAt: number): Promise<void> {
-    // Option series load on demand for the expiry a rule actually quotes.
+    // Chosen ATM/OTM contracts load on first quote. Preloading the whole near-spot
+    // chain for a long window re-reads hundreds of unused parquet files on small hosts.
   }
 
   instrument(symbol: string): OptionInstrument | undefined {
@@ -172,19 +173,12 @@ export class MarketDataBook {
 
   private series(source: PriceSource, symbol: string): PackedCandleSeries | undefined {
     const cached = this.packed[source].get(symbol);
-    if (cached) {
-      this.remember(source, symbol, cached);
-      return cached;
-    }
+    if (cached) return cached;
     if (this.missing[source].has(symbol)) return undefined;
     if (!this.lazyDir) return undefined;
     try {
-      const folder = join(this.lazyDir, "candles", SOURCE_DIR[source]);
-      const parquetPath = join(folder, parquetFileName(symbol));
-      const loaded = existsSync(parquetPath)
-        ? readParquetSeriesSync(parquetPath)
-        : parsePacked(JSON.parse(readFileSync(join(folder, packedFileName(symbol)), "utf8")));
-      this.validateSeries(loaded, `${source}:${symbol}`, source);
+      const loaded = this.readLazyFile(source, symbol);
+      this.acceptLoaded(loaded, `${source}:${symbol}`, source);
       this.remember(source, symbol, loaded);
       return loaded;
     } catch {
@@ -193,14 +187,30 @@ export class MarketDataBook {
     }
   }
 
+  private readLazyFile(source: PriceSource, symbol: string): PackedCandleSeries {
+    const folder = join(this.lazyDir!, "candles", SOURCE_DIR[source]);
+    const parquetPath = join(folder, parquetFileName(symbol));
+    if (existsSync(parquetPath)) return readParquetSeriesSync(parquetPath);
+    return parsePacked(JSON.parse(readFileSync(join(folder, packedFileName(symbol)), "utf8")));
+  }
+
+  private acceptLoaded(series: PackedCandleSeries, label: string, source: PriceSource): void {
+    if (!series.t.length) return;
+    validateCandle(unpackCandle(series, 0), label, source);
+    if (series.t.length > 1) {
+      const last = series.t.length - 1;
+      validateCandle(unpackCandle(series, last), label, source);
+      if (series.t[last]! < series.t[0]!) throw new Error(`Unsorted candles in ${label}`);
+    }
+  }
+
   private remember(source: PriceSource, symbol: string, series: PackedCandleSeries): void {
     const cache = this.packed[source];
-    if (cache.has(symbol)) cache.delete(symbol);
     cache.set(symbol, series);
     if (source === "underlying") return;
     while (cache.size > this.cacheLimit) {
       const oldest = cache.keys().next().value;
-      if (oldest === undefined) break;
+      if (oldest === undefined || oldest === symbol) break;
       cache.delete(oldest);
     }
   }
