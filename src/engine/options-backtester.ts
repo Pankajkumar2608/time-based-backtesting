@@ -1,5 +1,6 @@
 import { MarketDataBook } from "../data/market-data";
 import { calculateDeltaIndiaOptionFee } from "../exchange/delta-fees";
+import { onStrikeGrid, roundToStrikeGrid, strikeStep } from "../exchange/delta-india-strikes";
 import { localClockParts } from "../utils/time";
 import type {
   BacktestPosition,
@@ -527,15 +528,19 @@ export class OptionsBacktester {
         && Math.abs(best.candle.open - targetPremium) > strikeSelector.maxDifference) return undefined;
       return best.instrument;
     }
-    const strikes = listed
+    const listedStrikes = listed
       .map((instrument) => instrument.strike)
       .filter((strike, index, all) => all.indexOf(strike) === index)
       .sort((a, b) => a - b);
-    if (!strikes.length) return undefined;
+    if (!listedStrikes.length) return undefined;
+    const step = strikeStep(selector.underlying, timestamp, expiryAt, listedStrikes);
+    const strikes = listedStrikes.filter((value) => onStrikeGrid(value, step));
+    const grid = strikes.length ? strikes : listedStrikes;
 
     let strike: number | undefined;
-    const atmStrike = this.nearestListedStrike(strikes, spot);
-    const nearestIndex = atmStrike === undefined ? 0 : strikes.indexOf(atmStrike);
+    const atmTarget = roundToStrikeGrid(spot, step);
+    const atmStrike = this.nearestListedStrike(grid, atmTarget);
+    const nearestIndex = atmStrike === undefined ? 0 : grid.indexOf(atmStrike);
     switch (strikeSelector.kind) {
       case "atm":
         strike = atmStrike;
@@ -543,22 +548,22 @@ export class OptionsBacktester {
       case "otm": {
         const steps = Math.max(1, strikeSelector.steps ?? 1);
         const ordered = selector.right === "call"
-          ? strikes.filter((value) => value > spot).sort((a, b) => a - b)
-          : strikes.filter((value) => value < spot).sort((a, b) => b - a);
+          ? grid.filter((value) => value > spot).sort((a, b) => a - b)
+          : grid.filter((value) => value < spot).sort((a, b) => b - a);
         strike = ordered[steps - 1];
         break;
       }
       case "itm": {
         const steps = Math.max(1, strikeSelector.steps ?? 1);
         const ordered = selector.right === "call"
-          ? strikes.filter((value) => value < spot).sort((a, b) => b - a)
-          : strikes.filter((value) => value > spot).sort((a, b) => a - b);
+          ? grid.filter((value) => value < spot).sort((a, b) => b - a)
+          : grid.filter((value) => value > spot).sort((a, b) => a - b);
         strike = ordered[steps - 1];
         break;
       }
       case "offset": {
-        const targetIndex = Math.min(strikes.length - 1, Math.max(0, nearestIndex + strikeSelector.steps));
-        strike = strikes[targetIndex];
+        const targetIndex = Math.min(grid.length - 1, Math.max(0, nearestIndex + strikeSelector.steps));
+        strike = grid[targetIndex];
         break;
       }
       case "fixed":
@@ -1604,7 +1609,14 @@ function resolveAtmStraddlePremium(
     const calls = new Map(expiryCandidates.filter((item) => item.right === "call").map((item) => [item.strike, item]));
     const puts = new Map(expiryCandidates.filter((item) => item.right === "put").map((item) => [item.strike, item]));
     const commonStrikes = [...calls.keys()].filter((strike) => puts.has(strike));
-    commonStrikes.sort((a, b) => Math.abs(a - spot!) - Math.abs(b - spot!));
+    const step = strikeStep(underlying, context.timestamp, expiryAt, commonStrikes);
+    const atm = roundToStrikeGrid(spot, step);
+    commonStrikes.sort((a, b) => {
+      const onA = onStrikeGrid(a, step) ? 0 : 1;
+      const onB = onStrikeGrid(b, step) ? 0 : 1;
+      if (onA !== onB) return onA - onB;
+      return Math.abs(a - atm) - Math.abs(b - atm);
+    });
     for (const strike of commonStrikes) {
       const call = calls.get(strike)!;
       const put = puts.get(strike)!;

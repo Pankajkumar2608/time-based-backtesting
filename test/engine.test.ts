@@ -911,6 +911,31 @@ test("ATM uses the nearest listed strike, not a farther contract that happened t
   assert.notEqual(result.fills[0]?.price, 44_200);
 });
 
+test("BTC D1 ATM ignores a 100-step strike even when that contract has candles", () => {
+  const dayExpiry = zonedDateTimeToEpoch("2026-12-15", "17:30", TZ);
+  const lower = instrument("C-BTC-46200-151226", "call", 46_200, dayExpiry);
+  const hundred = instrument("C-BTC-46300-151226", "call", 46_300, dayExpiry);
+  const listed = instrument("C-BTC-46400-151226", "call", 46_400, dayExpiry);
+  const bars = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 480));
+  const dataset = baseDataset({
+    [lower.symbol]: bars,
+    [hundred.symbol]: bars,
+    [listed.symbol]: bars,
+  }, [lower, hundred, listed]);
+  dataset.underlyingCandles.BTC = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 46_345));
+  const strategy = baseStrategy();
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "atm", legs: [{
+      id: "call", side: "sell", contracts: 1,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.equal(result.fills[0]?.symbol, listed.symbol);
+});
+
 test("ATM skips a 100-step catalog strike that is not in the candle database", () => {
   const lower = instrument("C-BTC-46200-181226", "call", 46_200);
   const ghost = instrument("C-BTC-46300-181226", "call", 46_300);

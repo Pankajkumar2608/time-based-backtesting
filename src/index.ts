@@ -1,6 +1,7 @@
 export * from "./domain/types";
 export * from "./exchange/delta-fees";
 export * from "./exchange/delta-data";
+export * from "./exchange/delta-india-strikes";
 export * from "./data/market-data";
 export * from "./data/dataset-store";
 export * from "./data/packed-candles";
