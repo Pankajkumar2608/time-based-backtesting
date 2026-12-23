@@ -287,6 +287,8 @@ export interface ClosedTrade {
   contracts: number;
   entryAt: number;
   exitAt: number;
+  entrySide: TradeSide;
+  exitSide: TradeSide;
   entryPrice: number;
   exitPrice: number;
   grossPnl: number;

@@ -923,6 +923,8 @@ export class OptionsBacktester {
       contracts: closeContracts,
       entryAt: existing.entryAt,
       exitAt: timestamp,
+      entrySide: existing.side,
+      exitSide: existing.side === "buy" ? "sell" : "buy",
       entryPrice: existing.entryPrice,
       exitPrice: price,
       grossPnl,

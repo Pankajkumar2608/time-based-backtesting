@@ -974,8 +974,35 @@ test("Delta 0.001 BTC lots charge the published notional fee, not a 1.0 multipli
   }];
   const result = new OptionsBacktester().run(dataset, strategy);
   assert.equal(result.trades[0]?.symbol, call.symbol);
+  assert.equal(result.trades[0]?.entrySide, "buy");
+  assert.equal(result.trades[0]?.exitSide, "sell");
   assert.ok(Math.abs(result.trades[0]!.grossPnl + 0.05) < 1e-12);
   assert.ok(Math.abs(result.totalFees - 0.02124) < 1e-9);
+});
+
+test("100 lot short uses 0.001 multiplier so a $95.9 premium move is $9.59 not $9590", () => {
+  const call: OptionInstrument = { ...instrument("C-BTC-44400-181226", "call", 44_400), contractMultiplier: 0.001, tickSize: 0.1 };
+  const bars = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, i < 5 ? 183.8 : 279.7));
+  const dataset = baseDataset({ [call.symbol]: bars }, [call]);
+  dataset.underlyingCandles.BTC = Array.from({ length: 10 }, (_, i) => candle(t0 + i * 60_000, 50_000));
+  const strategy = baseStrategy(t0, t0 + 9 * 60_000);
+  strategy.feeModel = { notionalFeeRate: 0.0001, premiumCapRate: 0.035, gstRate: 0.18 };
+  strategy.rules = [{
+    id: "entry",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{ type: "open_position", groupId: "lot", legs: [{
+      id: "call", side: "sell", contracts: 100,
+      selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "atm" } },
+    }] }],
+  }, {
+    id: "exit",
+    trigger: { type: "time", at: "09:05", timezone: TZ, frequency: "once" },
+    actions: [{ type: "close_position", groupId: "lot" }],
+  }];
+  const result = new OptionsBacktester().run(dataset, strategy);
+  assert.ok(Math.abs(result.trades[0]!.grossPnl + 9.59) < 1e-9);
+  assert.equal(result.trades[0]?.entrySide, "sell");
+  assert.equal(result.trades[0]?.exitSide, "buy");
 });
 
 test("idle minutes between daily time rules still allow the next day's entry", () => {

@@ -167,7 +167,7 @@ async function runJob(job) {
       strategy: job.strategy,
       equityCurve: downsample(result.equityCurve, 400),
       trades: result.trades.slice(0, 2000),
-      fills: result.fills.slice(0, 400),
+      fills: result.fills.slice(0, 4000),
       resultPath,
     };
     log("done", {
