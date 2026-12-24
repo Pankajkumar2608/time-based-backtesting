@@ -46,6 +46,8 @@ const MAJOR_WARNINGS = new Set([
 const jobs = new Map();
 const UNDERLYINGS = ["BTC", "ETH", "XAUT"];
 const CONCURRENCY = Math.max(1, Math.floor(Number(process.env.BACKTEST_CONCURRENCY) || 2));
+// A stuck worker would hold a concurrency slot forever and block everyone queued behind it.
+const JOB_TIMEOUT_MS = Math.max(30_000, Number(process.env.BACKTEST_TIMEOUT_MS) || 5 * 60_000);
 let running = 0;
 const queue = [];
 
@@ -229,9 +231,14 @@ function runBacktestWorker(jobId, dir, strategy) {
       workerData: { jobId, dir, strategy },
     });
     let settled = false;
+    const timer = setTimeout(() => {
+      worker.terminate();
+      finish(new Error(`Backtest took longer than ${Math.round(JOB_TIMEOUT_MS / 60_000)} min and was stopped. Try a shorter date range.`));
+    }, JOB_TIMEOUT_MS);
     const finish = (error, result) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       if (error) reject(error);
       else resolve(result);
     };
@@ -319,6 +326,7 @@ function publicJob(job) {
     status: job.status,
     error: job.error,
     runtimeMs: job.runtimeMs,
+    ...(job.status === "queued" ? { queuePosition: queue.indexOf(job.jobId) + 1 } : {}),
     result: job.result,
   };
 }
