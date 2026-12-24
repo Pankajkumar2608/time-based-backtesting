@@ -44,6 +44,9 @@ const MAJOR_WARNINGS = new Set([
   "OPEN_POSITIONS_AT_DATA_END",
 ]);
 const jobs = new Map();
+// Long-poll: requests waiting for a job's state to change, by job id.
+const waiters = new Map();
+const MAX_WAIT_MS = 25_000;
 const UNDERLYINGS = ["BTC", "ETH", "XAUT"];
 const CONCURRENCY = Math.max(1, Math.floor(Number(process.env.BACKTEST_CONCURRENCY) || 2));
 // A stuck worker would hold a concurrency slot forever and block everyone queued behind it.
@@ -122,6 +125,11 @@ async function handleApi(req, res, url) {
     if (!job) return sendJson(res, 404, { error: "Job not found" });
     const userId = url.searchParams.get("userId") || "";
     if (userId && job.userId !== userId) return sendJson(res, 404, { error: "Job not found" });
+    const wait = Math.min(MAX_WAIT_MS, Math.max(0, Number(url.searchParams.get("wait")) || 0));
+    const since = url.searchParams.get("since");
+    // Hold the request until the state the client already has changes, or the wait runs out.
+    if (wait && since === jobState(job)) await waitForChange(job.jobId, wait, res);
+    if (res.destroyed) return;
     return sendJson(res, 200, publicJob(job));
   }
 
@@ -170,6 +178,9 @@ function pump() {
   running += 1;
   job.status = "running";
   job.startedAt = Date.now();
+  notify(jobId);
+  // Everyone still queued moved up one place.
+  for (const queuedId of queue) notify(queuedId);
   log("started", { jobId, underlying: job.underlying, waitMs: job.startedAt - job.createdAt });
   runJob(job).finally(() => {
     running -= 1;
@@ -222,7 +233,34 @@ async function runJob(job) {
     job.error = error instanceof Error ? error.message : String(error);
     job.runtimeMs = Date.now() - started;
     log("failed", { jobId: job.jobId, runtimeMs: job.runtimeMs, error: job.error });
+  } finally {
+    notify(job.jobId);
   }
+}
+
+function jobState(job) {
+  return job.status === "queued" ? `queued:${queue.indexOf(job.jobId) + 1}` : job.status;
+}
+
+function waitForChange(jobId, ms, res) {
+  return new Promise((resolve) => {
+    let set = waiters.get(jobId);
+    if (!set) waiters.set(jobId, (set = new Set()));
+    const done = () => {
+      clearTimeout(timer);
+      res.off("close", done);
+      set.delete(done);
+      if (!set.size && waiters.get(jobId) === set) waiters.delete(jobId);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    res.on("close", done);
+    set.add(done);
+  });
+}
+
+function notify(jobId) {
+  for (const done of [...(waiters.get(jobId) || [])]) done();
 }
 
 function runBacktestWorker(jobId, dir, strategy) {
@@ -324,6 +362,7 @@ function publicJob(job) {
   return {
     job_id: job.jobId,
     status: job.status,
+    state: jobState(job),
     error: job.error,
     runtimeMs: job.runtimeMs,
     ...(job.status === "queued" ? { queuePosition: queue.indexOf(job.jobId) + 1 } : {}),
