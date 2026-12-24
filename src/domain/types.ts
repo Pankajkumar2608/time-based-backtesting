@@ -120,13 +120,31 @@ export interface GroupRiskControl {
   maxLoss?: number;
   maxProfit?: number;
   trailing?: { activationProfit: number; giveback: number };
+  /**
+   * Combined-premium stop: close every leg when the group's net loss reaches this share of the
+   * net premium at entry (1 = 100%). Resolved to a currency maxLoss when the package opens.
+   */
+  maxLossPctOfPremium?: number;
 }
+
+/**
+ * How many contracts each leg gets. "lots" (default) uses each leg's `contracts`.
+ * Risk modes size from current equity × riskPct (0.01 = 1%) and the stop distance:
+ * - risk_per_leg: each leg on its own, so a leg's stop-loss loses about riskPct of equity.
+ * - risk_per_trade: legs scale together (keeping their `contracts` ratio) so the whole package
+ *   at its stops (combined-premium stop if set, else every leg's stop) loses about riskPct.
+ */
+export type PositionSizing =
+  | { mode: "lots" }
+  | { mode: "risk_per_leg"; riskPct: number }
+  | { mode: "risk_per_trade"; riskPct: number };
 
 export interface OpenPositionAction {
   type: "open_position";
   groupId: string;
   legs: OptionLegDefinition[];
   groupRisk?: GroupRiskControl;
+  sizing?: PositionSizing;
 }
 
 export interface ClosePositionAction {

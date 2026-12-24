@@ -1180,3 +1180,124 @@ test("idle minutes between daily time rules still allow the next day's entry", (
   assert.equal(result.fills.filter((fill) => fill.timestamp === day2 && fill.action === "open").length, 1);
   assert.equal(result.totalTrades, 2);
 });
+
+// --- Position sizing and combined-premium stop-loss ---
+
+function strangleRun(opts: {
+  callBars: Candle[];
+  putBars: Candle[];
+  sizing?: import("../src/index").PositionSizing;
+  groupRisk?: import("../src/index").GroupRiskControl;
+  callRisk?: import("../src/index").PremiumRiskControl;
+  putRisk?: import("../src/index").PremiumRiskControl;
+  minutes?: number;
+}) {
+  const call = instrument("C-BTC-110-181226", "call", 110);
+  const put = instrument("P-BTC-90-181226", "put", 90);
+  const minutes = opts.minutes ?? opts.callBars.length;
+  const dataset = baseDataset({ [call.symbol]: opts.callBars, [put.symbol]: opts.putBars }, [call, put], minutes);
+  const strategy = baseStrategy(t0, t0 + (minutes - 1) * 60_000);
+  strategy.rules = [{
+    id: "open",
+    trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
+    actions: [{
+      type: "open_position",
+      groupId: "strangle",
+      ...(opts.sizing ? { sizing: opts.sizing } : {}),
+      ...(opts.groupRisk ? { groupRisk: opts.groupRisk } : {}),
+      legs: [
+        { id: "call", side: "sell", contracts: 1, ...(opts.callRisk ? { risk: opts.callRisk } : {}), selector: { underlying: "BTC", right: "call", expiry: { kind: "nearest" }, strike: { kind: "fixed", value: 110 } } },
+        { id: "put", side: "sell", contracts: 1, ...(opts.putRisk ? { risk: opts.putRisk } : {}), selector: { underlying: "BTC", right: "put", expiry: { kind: "nearest" }, strike: { kind: "fixed", value: 90 } } },
+      ],
+    }],
+  }];
+  return new OptionsBacktester().run(dataset, strategy);
+}
+
+const flat = (price: number, n = 4) => Array.from({ length: n }, (_, i) => candle(t0 + i * 60_000, price));
+const openContracts = (result: ReturnType<typeof strangleRun>) =>
+  Object.fromEntries(result.fills.filter((fill) => fill.action === "open").map((fill) => [fill.legId, fill.contracts]));
+
+test("default sizing keeps the configured lots", () => {
+  const result = strangleRun({ callBars: flat(10), putBars: flat(4), callRisk: { stopLossPct: 0.5 } });
+  assert.deepEqual(openContracts(result), { call: 1, put: 1 });
+});
+
+test("risk % per leg sizes each leg so its own stop-loss risks the same share of equity", () => {
+  // Equity 1000 × 1% = 10. Call: entry 10, 50% SL → 5 per contract → 2. Put: entry 4, 50% SL → 2 → 5.
+  const result = strangleRun({
+    callBars: flat(10), putBars: flat(4),
+    sizing: { mode: "risk_per_leg", riskPct: 0.01 },
+    callRisk: { stopLossPct: 0.5 }, putRisk: { stopLossPct: 0.5 },
+  });
+  assert.deepEqual(openContracts(result), { call: 2, put: 5 });
+});
+
+test("risk % per trade scales call and put together from their combined stop-loss", () => {
+  // 3% of 1000 = 30. One set loses 5 (call) + 2 (put) = 7 at its stops → floor(30/7) = 4 of each.
+  const result = strangleRun({
+    callBars: flat(10), putBars: flat(4),
+    sizing: { mode: "risk_per_trade", riskPct: 0.03 },
+    callRisk: { stopLossPct: 0.5 }, putRisk: { stopLossPct: 0.5 },
+  });
+  assert.deepEqual(openContracts(result), { call: 4, put: 4 });
+});
+
+test("risk % per trade uses the combined-premium stop when one is set", () => {
+  // Premium collected per set = 10 + 4 = 14; 100% stop → 14 per set; 30 / 14 → 2 of each. No leg stops needed.
+  const result = strangleRun({
+    callBars: flat(10), putBars: flat(4),
+    sizing: { mode: "risk_per_trade", riskPct: 0.03 },
+    groupRisk: { maxLossPctOfPremium: 1 },
+  });
+  assert.deepEqual(openContracts(result), { call: 2, put: 2 });
+});
+
+test("risk sizing skips the entry with a clear warning when a short leg has no stop-loss", () => {
+  const result = strangleRun({
+    callBars: flat(10), putBars: flat(4),
+    sizing: { mode: "risk_per_leg", riskPct: 0.01 },
+    callRisk: { stopLossPct: 0.5 },
+  });
+  assert.equal(result.fills.length, 0);
+  const warning = result.warnings.find((item) => item.code === "SIZING_SKIPPED");
+  assert.ok(warning);
+  assert.match(warning.message, /leg put needs a stop-loss/);
+});
+
+test("risk sizing skips the entry when the budget is below one contract", () => {
+  const result = strangleRun({
+    callBars: flat(10), putBars: flat(4),
+    sizing: { mode: "risk_per_leg", riskPct: 0.001 }, // budget 1 < 5 per call contract
+    callRisk: { stopLossPct: 0.5 }, putRisk: { stopLossPct: 0.5 },
+  });
+  assert.equal(result.fills.length, 0);
+  assert.ok(result.warnings.some((item) => item.code === "SIZING_SKIPPED" && /less than one contract/.test(item.message)));
+});
+
+test("combined-premium stop-loss closes both legs once the package loses that share of premium", () => {
+  // Premium 10 + 10 = 20. A 50% stop = 10 loss. Call jumps to 21 at minute 1 close → loss 11 → exit next open.
+  const callBars = [candle(t0, 10), candle(t0 + 60_000, 10, 21, 10, 21), candle(t0 + 120_000, 21), candle(t0 + 180_000, 21)];
+  const result = strangleRun({ callBars, putBars: flat(10), groupRisk: { maxLossPctOfPremium: 0.5 } });
+  assert.equal(result.totalTrades, 2);
+  assert.ok(result.trades.every((trade) => trade.exitReason === "strategy_stop_loss" && trade.exitAt === t0 + 120_000));
+});
+
+test("combined-premium stop-loss stays open while the loss is below that share of premium", () => {
+  const callBars = [candle(t0, 10), candle(t0 + 60_000, 10, 21, 10, 21), candle(t0 + 120_000, 21), candle(t0 + 180_000, 21)];
+  const result = strangleRun({ callBars, putBars: flat(10), groupRisk: { maxLossPctOfPremium: 1 } }); // 100% = 20 loss
+  assert.ok(!result.trades.some((trade) => trade.exitReason === "strategy_stop_loss"));
+});
+
+test("combined-premium stop scales with risk-sized contracts and keeps a tighter USD cap", async () => {
+  const { resolveGroupRisk, sizePackage } = await import("../src/index");
+  const legs = [
+    { id: "call", side: "sell" as const, contracts: 1, entryPrice: 10, unitValue: 1 },
+    { id: "put", side: "sell" as const, contracts: 1, entryPrice: 4, unitValue: 1 },
+  ];
+  assert.deepEqual(resolveGroupRisk({ maxLossPctOfPremium: 1 }, legs, [3, 3]), { maxLossPctOfPremium: 1, maxLoss: 42 });
+  assert.equal(resolveGroupRisk({ maxLossPctOfPremium: 1, maxLoss: 20 }, legs, [3, 3])!.maxLoss, 20);
+  // A long leg without a stop risks its whole premium.
+  assert.deepEqual(sizePackage([{ id: "long", side: "buy", contracts: 1, entryPrice: 5, unitValue: 1 }], { mode: "risk_per_leg", riskPct: 0.02 }, undefined, 1000), [4]);
+  assert.throws(() => strangleRun({ callBars: flat(10), putBars: flat(4), sizing: { mode: "risk_per_trade", riskPct: 2 } }), /riskPct/);
+});

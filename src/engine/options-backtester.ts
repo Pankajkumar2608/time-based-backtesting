@@ -19,6 +19,7 @@ import type {
   GroupRiskControl,
   OptionInstrument,
   OptionLegDefinition,
+  PositionSizing,
   PremiumRiskControl,
   RuleTrigger,
   StrategyAction,
@@ -337,7 +338,7 @@ export class OptionsBacktester {
     for (const action of actions) {
       switch (action.type) {
         case "open_position":
-          this.openPosition(action.groupId, action.legs, action.groupRisk, timestamp, market, strategy, state, candles, ruleId);
+          this.openPosition(action.groupId, action.legs, action.groupRisk, timestamp, market, strategy, state, candles, ruleId, action.sizing);
           break;
         case "close_position":
           this.closeMatchingPositions(action, timestamp, market, strategy, state, candles);
@@ -395,9 +396,11 @@ export class OptionsBacktester {
     state: SimulationState,
     candles: Map<string, Candle>,
     ruleId: string,
+    sizing?: PositionSizing,
   ): void {
     if (state.tradingHalted || state.queuedGroupRiskExits.has(groupId)) return;
     validateGroupRisk(groupRisk, groupId);
+    validateSizing(sizing, groupId);
     if (!legDefinitions.length) throw new Error(`Rule ${ruleId} tried to open an empty position group`);
     if (strategy.maxOpenGroups !== undefined) {
       const openGroups = new Set(state.positions.map((position) => position.groupId));
@@ -459,27 +462,47 @@ export class OptionsBacktester {
       resolved.push({ definition: leg, instrument, candle, spot });
     }
 
+    const fx = strategy.margin?.quoteToAccountFx ?? 1;
+    const priced = resolved.map((item) => ({
+      ...item,
+      fillPrice: this.applySlippage(item.candle.open, item.instrument.tickSize, item.definition.side, strategy.execution?.slippageBps ?? 0),
+    }));
+    const sizingLegs = priced.map((item) => ({
+      id: item.definition.id,
+      side: item.definition.side,
+      contracts: item.definition.contracts,
+      entryPrice: item.fillPrice,
+      unitValue: item.instrument.contractMultiplier * fx,
+      risk: item.definition.risk,
+    }));
+    const sized = sizePackage(sizingLegs, sizing, groupRisk, this.calculateEquity(strategy, state));
+    if (typeof sized === "string") {
+      this.warn(state, "SIZING_SKIPPED", `Package ${groupId} was not opened: ${sized}`, timestamp);
+      return;
+    }
+    const effectiveGroupRisk = resolveGroupRisk(groupRisk, sizingLegs, sized);
+
     const proposedPositions: BacktestPosition[] = [];
     const proposedFills: Fill[] = [];
     let proposedFees = 0;
-    for (const item of resolved) {
+    for (const [index, item] of priced.entries()) {
+      const contracts = sized[index]!;
       const liquidity = item.definition.liquidity ?? strategy.execution?.defaultLiquidity ?? "taker";
-      const orderSide = item.definition.side;
-      const fillPrice = this.applySlippage(item.candle.open, item.instrument.tickSize, orderSide, strategy.execution?.slippageBps ?? 0);
-      const fee = this.calculateFee(timestamp, item.instrument, item.spot, fillPrice, item.definition.contracts, liquidity, strategy);
+      const fillPrice = item.fillPrice;
+      const fee = this.calculateFee(timestamp, item.instrument, item.spot, fillPrice, contracts, liquidity, strategy);
       const position: BacktestPosition = {
         id: `pos-${state.nextId++}`,
         groupId,
         legId: item.definition.id,
         instrument: item.instrument,
         side: item.definition.side,
-        contracts: item.definition.contracts,
+        contracts,
         entryAt: timestamp,
         entryPrice: fillPrice,
         entrySpotPrice: item.spot,
         entryFeeRemaining: fee.totalFee,
         risk: item.definition.risk ?? {},
-        groupRisk,
+        groupRisk: effectiveGroupRisk,
         liquidity,
         bestFavourablePremium: fillPrice,
         latestPremium: fillPrice,
@@ -495,7 +518,7 @@ export class OptionsBacktester {
         legId: item.definition.id,
         side: item.definition.side,
         action: "open",
-        contracts: item.definition.contracts,
+        contracts,
         price: fillPrice,
         spotPrice: item.spot,
         liquidity,
@@ -1393,6 +1416,13 @@ export class OptionsBacktester {
       "Delta's portfolio margin offsets, liquidation sequence and ADL are not reproduced; maintenance-triggered closes are estimates.",
       "This is a historical simulator on 1-minute candles, not live order-book matching.",
     ];
+    const opens = strategy.rules.flatMap((rule) => collectOpenActions(rule.actions));
+    if (opens.some((action) => action.sizing && action.sizing.mode !== "lots")) {
+      assumptions.push("Risk-% sizing uses account equity at entry and each stop's exact level; contracts are rounded down, and gaps past a stop or fees can lose more than the planned risk.");
+    }
+    if (opens.some((action) => action.groupRisk?.maxLossPctOfPremium !== undefined)) {
+      assumptions.push("Combined-premium stop-loss is checked on each 1-minute close (net of fees) and closes all legs at the next minute's open.");
+    }
     if (dataset.source !== "delta") assumptions.push("Dataset source is not Delta historical data; results are only as realistic as the supplied custom/synthetic candles.");
     if (strategy.margin?.quoteToAccountFx !== undefined && strategy.margin.quoteToAccountFx !== 1) {
       assumptions.push(`P&L is scaled by quoteToAccountFx=${strategy.margin.quoteToAccountFx}.`);
@@ -1444,6 +1474,11 @@ function collectActionUnderlyings(actions: StrategyAction[]): string[] {
   return symbols;
 }
 
+function collectOpenActions(actions: StrategyAction[]): Array<Extract<StrategyAction, { type: "open_position" }>> {
+  return actions.flatMap((action) => action.type === "open_position" ? [action]
+    : action.type === "schedule" ? collectOpenActions(action.actions) : []);
+}
+
 function padClock(value: number): string {
   return String(value).padStart(2, "0");
 }
@@ -1454,6 +1489,9 @@ function formatSpot(value: number): string {
 
 function validateGroupRisk(risk: GroupRiskControl | undefined, groupId: string): void {
   if (!risk) return;
+  if (risk.maxLossPctOfPremium !== undefined && (!Number.isFinite(risk.maxLossPctOfPremium) || risk.maxLossPctOfPremium <= 0)) {
+    throw new RangeError(`Group ${groupId} risk.maxLossPctOfPremium must be positive; 1 means 100% of the combined premium`);
+  }
   for (const field of ["maxLoss", "maxProfit"] as const) {
     const value = risk[field];
     if (value !== undefined && (!Number.isFinite(value) || value < 0)) {
@@ -1466,6 +1504,110 @@ function validateGroupRisk(risk: GroupRiskControl | undefined, groupId: string):
       throw new RangeError(`Group ${groupId} trailing activationProfit must be non-negative and giveback must be positive`);
     }
   }
+}
+
+function validateSizing(sizing: PositionSizing | undefined, groupId: string): void {
+  if (!sizing || sizing.mode === "lots") return;
+  if (sizing.mode !== "risk_per_leg" && sizing.mode !== "risk_per_trade") {
+    throw new RangeError(`Group ${groupId} sizing.mode must be lots, risk_per_leg or risk_per_trade`);
+  }
+  if (!Number.isFinite(sizing.riskPct) || sizing.riskPct <= 0 || sizing.riskPct > 1) {
+    throw new RangeError(`Group ${groupId} sizing.riskPct must be in (0, 1]; 0.01 means 1% of equity`);
+  }
+}
+
+export interface SizingLeg {
+  id: string;
+  side: "buy" | "sell";
+  /** Fixed lots, or the ratio between legs in risk_per_trade mode. */
+  contracts: number;
+  entryPrice: number;
+  /** Account currency per 1.0 of premium per contract (multiplier × FX). */
+  unitValue: number;
+  risk?: PremiumRiskControl;
+}
+
+/** Account-currency loss for one contract if the leg's own stop-loss fills exactly at its level. */
+export function legStopLossPerContract(leg: SizingLeg): number | undefined {
+  const risk = leg.risk ?? {};
+  let stop: number | undefined;
+  // Same precedence as processIntrabarRisk: an absolute premium stop overrides a percent stop.
+  if (leg.side === "buy") {
+    if (risk.stopLossPct !== undefined) stop = Math.max(0, leg.entryPrice * (1 - risk.stopLossPct));
+    if (risk.stopLossPremium !== undefined) stop = risk.stopLossPremium;
+    // A long option can never lose more than its premium.
+    const distance = leg.entryPrice - (stop ?? 0);
+    return distance > 0 ? distance * leg.unitValue : undefined;
+  }
+  if (risk.stopLossPct !== undefined) stop = leg.entryPrice * (1 + risk.stopLossPct);
+  if (risk.stopLossPremium !== undefined) stop = risk.stopLossPremium;
+  if (stop === undefined) return undefined;
+  const distance = stop - leg.entryPrice;
+  return distance > 0 ? distance * leg.unitValue : undefined;
+}
+
+/** Net premium in account currency: credit received is positive, debit paid negative. */
+export function netPremium(legs: SizingLeg[], contracts: number[]): number {
+  return legs.reduce((sum, leg, index) =>
+    sum + (leg.side === "sell" ? 1 : -1) * leg.entryPrice * contracts[index]! * leg.unitValue, 0);
+}
+
+/**
+ * Contracts per leg, or a human-readable reason the package cannot be sized.
+ * Floors to whole contracts so the planned stop-out never exceeds the risk budget (fees excluded).
+ */
+export function sizePackage(
+  legs: SizingLeg[],
+  sizing: PositionSizing | undefined,
+  groupRisk: GroupRiskControl | undefined,
+  equity: number,
+): number[] | string {
+  const lots = legs.map((leg) => leg.contracts);
+  if (!sizing || sizing.mode === "lots") return lots;
+  const budget = equity * sizing.riskPct;
+  if (!(budget > 0)) return `equity ${equity.toFixed(2)} leaves no risk budget.`;
+  const pct = `${(sizing.riskPct * 100).toFixed(2)}%`;
+
+  if (sizing.mode === "risk_per_leg") {
+    const sized: number[] = [];
+    for (const leg of legs) {
+      const loss = legStopLossPerContract(leg);
+      if (loss === undefined) return `leg ${leg.id} needs a stop-loss above its entry premium for risk-per-leg sizing (a short option without one has unlimited risk).`;
+      const contracts = Math.floor(budget / loss);
+      if (contracts < 1) return `${pct} of equity (${budget.toFixed(2)}) is less than one contract's stop-loss on leg ${leg.id} (${loss.toFixed(2)}).`;
+      sized.push(contracts);
+    }
+    return sized;
+  }
+
+  let lossPerSet: number;
+  if (groupRisk?.maxLossPctOfPremium !== undefined) {
+    lossPerSet = groupRisk.maxLossPctOfPremium * Math.abs(netPremium(legs, lots));
+  } else {
+    lossPerSet = 0;
+    for (const leg of legs) {
+      const loss = legStopLossPerContract(leg);
+      if (loss === undefined) return `leg ${leg.id} needs a stop-loss (or set a combined-premium stop-loss) for risk-per-trade sizing.`;
+      lossPerSet += loss * leg.contracts;
+    }
+  }
+  if (!(lossPerSet > 0)) return "the package's stop-loss distance is zero, so risk-per-trade sizing cannot work.";
+  const multiple = Math.floor(budget / lossPerSet);
+  if (multiple < 1) return `${pct} of equity (${budget.toFixed(2)}) is less than one package's stop-loss (${lossPerSet.toFixed(2)}).`;
+  return lots.map((contracts) => contracts * multiple);
+}
+
+/** Turns a combined-premium stop into a currency maxLoss for this specific entry. */
+export function resolveGroupRisk(
+  groupRisk: GroupRiskControl | undefined,
+  legs: SizingLeg[],
+  contracts: number[],
+): GroupRiskControl | undefined {
+  if (groupRisk?.maxLossPctOfPremium === undefined) return groupRisk;
+  const premiumStop = groupRisk.maxLossPctOfPremium * Math.abs(netPremium(legs, contracts));
+  // A zero-premium package would stop out instantly; leave it to the other controls.
+  if (!(premiumStop > 0)) return groupRisk;
+  return { ...groupRisk, maxLoss: Math.min(groupRisk.maxLoss ?? Number.POSITIVE_INFINITY, premiumStop) };
 }
 
 function validateLegRisk(risk: PremiumRiskControl | undefined, legId: string): void {
