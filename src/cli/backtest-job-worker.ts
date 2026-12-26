@@ -1,10 +1,16 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { loadMarketDataBook } from "../data/dataset-store";
 import { OptionsBacktester } from "../engine/options-backtester";
-import type { BacktestStrategy } from "../domain/types";
+import type { BacktestStrategy, BacktestWarning } from "../domain/types";
 
 function progress(stage: string, fields: Record<string, unknown> = {}): void {
   parentPort?.postMessage({ progress: true, stage, ...fields });
+}
+
+function countByCode(warnings: BacktestWarning[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const { code } of warnings) counts[code] = (counts[code] ?? 0) + 1;
+  return counts;
 }
 
 async function main(): Promise<void> {
@@ -29,7 +35,9 @@ async function main(): Promise<void> {
     fills: result.fills.length,
     warnings: result.warnings.length,
     netPnl: result.netPnl,
+    warningCodes: countByCode(result.warnings),
   });
+  if (result.skippedEntries.length) progress("entries_skipped", { jobId, trades: result.totalTrades, reasons: result.skippedEntries });
   parentPort?.postMessage({ ok: true, result });
 }
 

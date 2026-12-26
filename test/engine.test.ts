@@ -423,7 +423,9 @@ test("estimated margin utilization can reject an entire option package", () => {
   }];
   const result = new OptionsBacktester().run(dataset, strategy);
   assert.equal(result.fills.length, 0);
-  assert.ok(result.warnings.some((warning) => warning.code === "MARGIN_LIMIT_REJECTED"));
+  const warning = result.warnings.find((item) => item.code === "MARGIN_LIMIT_REJECTED");
+  assert.match(warning?.message ?? "", /sell 1 lots C-BTC-100-181226 .* needs about .* margin, but equity is/);
+  assert.deepEqual(result.skippedEntries, [{ code: "MARGIN_LIMIT_REJECTED", count: 1, example: warning!.message, exampleAt: t0 }]);
 });
 
 test("premium selector chooses the closest contract premium at the scheduled entry", () => {

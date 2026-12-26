@@ -20,6 +20,7 @@ import type {
   OptionInstrument,
   OptionLegDefinition,
   PositionSizing,
+  SkippedEntries,
   PremiumRiskControl,
   RuleTrigger,
   StrategyAction,
@@ -61,6 +62,17 @@ interface RiskTrigger {
   triggerSource: "traded" | "mark";
 }
 
+// Warnings that mean a due entry was not opened.
+const ENTRY_SKIP_CODES = new Set([
+  "MISSED_SCHEDULED_ENTRY",
+  "MISSING_UNDERLYING_PRICE",
+  "NO_MATCHING_OPTION",
+  "NO_COMMON_EXPIRY",
+  "MISSING_OPTION_CANDLE",
+  "SIZING_SKIPPED",
+  "MARGIN_LIMIT_REJECTED",
+]);
+
 interface SimulationState {
   positions: BacktestPosition[];
   fills: Fill[];
@@ -68,6 +80,7 @@ interface SimulationState {
   equityCurve: EquityPoint[];
   warnings: BacktestWarning[];
   warningKeys: Set<string>;
+  skippedEntries: Map<string, SkippedEntries>;
   variables: Map<string, Scalar>;
   pending: PendingActions[];
   firedRules: Set<string>;
@@ -101,6 +114,7 @@ export class OptionsBacktester {
       equityCurve: [],
       warnings: [],
       warningKeys: new Set(),
+      skippedEntries: new Map(),
       variables: new Map(),
       pending: [],
       firedRules: new Set(),
@@ -215,6 +229,7 @@ export class OptionsBacktester {
       trades: state.trades,
       equityCurve: state.equityCurve,
       warnings: state.warnings,
+      skippedEntries: [...state.skippedEntries.values()].sort((a, b) => b.count - a.count),
       openPositions: state.positions.map((position) => ({ ...position, instrument: { ...position.instrument }, risk: { ...position.risk } })),
       dataQuality: meta.dataQuality,
       assumptions: this.assumptions(meta, strategy),
@@ -533,7 +548,8 @@ export class OptionsBacktester {
         + this.calculateUnrealizedPnl(allPositions, strategy.margin?.quoteToAccountFx ?? 1);
       const utilization = projectedEquity > 0 ? projectedMargin / projectedEquity : Number.POSITIVE_INFINITY;
       if (utilization > strategy.margin.maxMarginUtilization) {
-        this.warn(state, "MARGIN_LIMIT_REJECTED", `Position group ${groupId} rejected: estimated margin utilization ${(utilization * 100).toFixed(2)}% exceeds configured ${(strategy.margin.maxMarginUtilization * 100).toFixed(2)}% limit.`, timestamp);
+        const size = proposedPositions.map((position) => `${position.side} ${position.contracts} lots ${position.instrument.symbol} at ${position.entryPrice}`).join(" + ");
+        this.warn(state, "MARGIN_LIMIT_REJECTED", `Position group ${groupId} rejected: ${size} needs about ${projectedMargin.toFixed(2)} ${strategy.currency} margin, but equity is ${projectedEquity.toFixed(2)} ${strategy.currency}. Estimated margin utilization ${(utilization * 100).toFixed(2)}% exceeds configured ${(strategy.margin.maxMarginUtilization * 100).toFixed(2)}% limit.`, timestamp);
         return;
       }
     }
@@ -1399,6 +1415,12 @@ export class OptionsBacktester {
   }
 
   private warn(state: SimulationState, code: string, message: string, timestamp?: number, symbol?: string): void {
+    if (ENTRY_SKIP_CODES.has(code)) {
+      // Counted before de-duplication: the same message on two days is two skipped entries.
+      const skipped = state.skippedEntries.get(code);
+      if (skipped) skipped.count += 1;
+      else state.skippedEntries.set(code, { code, count: 1, example: message, exampleAt: timestamp });
+    }
     const key = `${code}\0${symbol ?? ""}\0${message}`;
     if (state.warningKeys.has(key)) return;
     state.warningKeys.add(key);

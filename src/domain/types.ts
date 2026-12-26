@@ -338,6 +338,15 @@ export interface BacktestWarning {
   symbol?: string;
 }
 
+/** Entries that were due but not opened, grouped by warning code. */
+export interface SkippedEntries {
+  code: string;
+  count: number;
+  /** First occurrence, with its actual numbers. */
+  example: string;
+  exampleAt?: number;
+}
+
 export interface BacktestResult {
   strategyId: string;
   strategyName: string;
@@ -359,6 +368,7 @@ export interface BacktestResult {
   trades: ClosedTrade[];
   equityCurve: EquityPoint[];
   warnings: BacktestWarning[];
+  skippedEntries: SkippedEntries[];
   openPositions: BacktestPosition[];
   dataQuality?: DatasetQuality;
   assumptions: string[];

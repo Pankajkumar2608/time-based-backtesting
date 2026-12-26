@@ -219,6 +219,7 @@ async function runJob(job) {
       fills: result.fills.slice(0, 4000),
       // Only problems that change trades or P&L reach the user; the saved result file keeps all of them.
       warnings: result.warnings.filter((warning) => MAJOR_WARNINGS.has(warning.code)).slice(0, 500),
+      skippedEntries: result.skippedEntries,
       resultPath,
     };
     log("done", {
