@@ -62,13 +62,13 @@ Expiry selection is deterministic and uses only contracts listed and present in 
 
 - Per-leg stop / target are measured from entry option premium. For a short leg, premium rise is adverse (stop) and premium fall is favourable (target).
 - Per-leg trailing stop is computed from the best favourable premium observed before the current candle. This deliberately avoids assuming an intrabar high/low order that OHLC does not establish.
-- Group-level max loss/profit/trailing are computed from the group net P&L, including realized portions and remaining open legs.
+- Group-level max loss/profit/trailing are computed from the group P&L before fees and slippage, including realized portions and remaining open legs.
 - Portfolio-level max loss/profit/trailing operate across strategy P&L.
-- Group and portfolio exits fill in the same candle, where combined P&L crosses the limit (or at the open on a gap), plus slippage. See ADR 0004.
+- Group and portfolio exits fill in the same candle, where combined P&L crosses the limit (or at the open on a gap). See ADR 0004 and 0005.
 
 ## Fill model
 
-Market entries use the current candle open plus adverse slippage. Stop and target exits triggered by traded OHLC use the touched trigger price, with opening-gap handling, plus adverse slippage. If the risk source is mark price, mark OHLC determines whether a trigger occurred, while the fill uses the adverse traded-candle extreme as a deliberately conservative proxy (and emits a warning), because mark price is not executable. Prices are rounded to the contract tick size. The simulator currently fills the requested quantity completely; there is no depth/queue/partial-fill market model. This is an explicit assumption.
+Market entries use the current candle open. Stop and target exits triggered by traded OHLC use the touched trigger price, with opening-gap handling. Slippage is recorded separately as a cost and never changes a price (ADR 0005). If the risk source is mark price, mark OHLC determines whether a trigger occurred, while the fill uses the adverse traded-candle extreme as a deliberately conservative proxy (and emits a warning), because mark price is not executable. Prices are rounded to the contract tick size. The simulator currently fills the requested quantity completely; there is no depth/queue/partial-fill market model. This is an explicit assumption.
 
 If stop and target are both touched in a minute candle, `stop_first` is the conservative default. The result includes `AMBIGUOUS_INTRABAR_STOP_TARGET`. `target_first` is available only as a sensitivity assumption, not a claim of true execution order.
 

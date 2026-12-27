@@ -313,6 +313,7 @@ function summary(result) {
     profitFactor: result.profitFactor,
     totalTrades: result.totalTrades,
     totalFees: result.totalFees,
+    totalSlippage: result.totalSlippage,
     assumptions: result.assumptions,
   };
 }

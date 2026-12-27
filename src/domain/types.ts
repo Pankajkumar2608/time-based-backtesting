@@ -288,6 +288,8 @@ export interface Fill {
   spotPrice: number;
   liquidity: Liquidity;
   fee: number;
+  /** Slippage cost in account currency; `price` does not include it. */
+  slippage?: number;
   feeBreakdown: {
     notional: number;
     premiumValue: number;
@@ -314,6 +316,8 @@ export interface ClosedTrade {
   grossPnl: number;
   entryFee: number;
   exitFee: number;
+  /** Entry + exit slippage cost in account currency; deducted from netPnl only. */
+  slippage?: number;
   netPnl: number;
   exitReason: ExitReason;
   ambiguousIntrabar?: boolean;
@@ -358,6 +362,7 @@ export interface BacktestResult {
   realizedGrossPnl: number;
   unrealizedPnl: number;
   totalFees: number;
+  totalSlippage?: number;
   netPnl: number;
   returnPct: number;
   maxDrawdown: number;
@@ -385,6 +390,7 @@ export interface BacktestPosition {
   entryPrice: number;
   entrySpotPrice: number;
   entryFeeRemaining: number;
+  entrySlippageRemaining?: number;
   risk: PremiumRiskControl;
   groupRisk?: GroupRiskControl;
   liquidity: Liquidity;

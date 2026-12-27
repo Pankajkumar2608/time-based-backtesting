@@ -1007,7 +1007,7 @@ test("ATM uses the nearest listed strike, not a farther contract that happened t
   }];
   const result = new OptionsBacktester().run(dataset, strategy);
   assert.equal(result.fills[0]?.symbol, atm.symbol);
-  assert.equal(result.fills[0]?.price, 419.9);
+  assert.equal(result.fills[0]?.price, 420.1);
   assert.notEqual(result.fills[0]?.price, 442);
   assert.notEqual(result.fills[0]?.price, 44_200);
 });
@@ -1190,6 +1190,8 @@ function strangleRun(opts: {
   putBars: Candle[];
   sizing?: import("../src/index").PositionSizing;
   groupRisk?: import("../src/index").GroupRiskControl;
+  slippageBps?: number;
+  feeModel?: import("../src/index").BacktestStrategy["feeModel"];
   callRisk?: import("../src/index").PremiumRiskControl;
   putRisk?: import("../src/index").PremiumRiskControl;
   minutes?: number;
@@ -1199,6 +1201,8 @@ function strangleRun(opts: {
   const minutes = opts.minutes ?? opts.callBars.length;
   const dataset = baseDataset({ [call.symbol]: opts.callBars, [put.symbol]: opts.putBars }, [call, put], minutes);
   const strategy = baseStrategy(t0, t0 + (minutes - 1) * 60_000);
+  if (opts.slippageBps !== undefined) strategy.execution = { ...strategy.execution, slippageBps: opts.slippageBps };
+  if (opts.feeModel) strategy.feeModel = opts.feeModel;
   strategy.rules = [{
     id: "open",
     trigger: { type: "time", at: "09:00", timezone: TZ, frequency: "once" },
@@ -1351,4 +1355,29 @@ test("combined-premium stop scales with risk-sized contracts and keeps a tighter
   // A long leg without a stop risks its whole premium.
   assert.deepEqual(sizePackage([{ id: "long", side: "buy", contracts: 1, entryPrice: 5, unitValue: 1 }], { mode: "risk_per_leg", riskPct: 0.02 }, undefined, 1000), [4]);
   assert.throws(() => strangleRun({ callBars: flat(10), putBars: flat(4), sizing: { mode: "risk_per_trade", riskPct: 2 } }), /riskPct/);
+});
+
+test("fees and slippage never move prices or the combined stop, and are deducted from the finished trade", () => {
+  // CE 74 + PE 26 = 100; a 100% stop exits when the pair costs 200, whatever the costs are.
+  const callBars = [candle(t0, 74), candle(t0 + 60_000, 74, 190, 74, 190), candle(t0 + 120_000, 190), candle(t0 + 180_000, 190)];
+  const run = (slippageBps: number, notionalFeeRate: number) => strangleRun({
+    callBars, putBars: flat(26), groupRisk: { maxLossPctOfPremium: 1 }, slippageBps, feeModel: { notionalFeeRate, premiumCapRate: 1, gstRate: 0 },
+  });
+  const free = run(0, 0);
+  const costly = run(100, 0.01);
+  const prices = (result: typeof free) => result.trades.map((trade) => [trade.legId, trade.entryPrice, trade.exitPrice, trade.exitAt]);
+  assert.deepEqual(prices(free), [["call", 74, 174, t0 + 60_000], ["put", 26, 26, t0 + 60_000]]);
+  assert.deepEqual(prices(costly), prices(free));
+  assert.ok(costly.totalFees > 0);
+  assert.ok(Math.abs(costly.totalSlippage! - 3) < 1e-9); // 1% of 100 in + 1% of 200 out
+  assert.ok(Math.abs(costly.netPnl - (-100 - costly.totalFees - 3)) < 1e-9);
+  const tradeNet = costly.trades.reduce((sum, trade) => sum + trade.netPnl, 0);
+  assert.ok(Math.abs(tradeNet - costly.netPnl) < 1e-9);
+  assert.ok(Math.abs(costly.equityCurve.at(-1)!.equity - costly.endingEquity) < 1e-9);
+});
+
+test("a loss just under the combined stop stays open even when costs would push it over", () => {
+  const callBars = [candle(t0, 74), candle(t0 + 60_000, 74, 173.9, 74, 173.9), candle(t0 + 120_000, 173.9), candle(t0 + 180_000, 173.9)];
+  const result = strangleRun({ callBars, putBars: flat(26), groupRisk: { maxLossPctOfPremium: 1 }, slippageBps: 100, feeModel: { notionalFeeRate: 0.01, premiumCapRate: 1, gstRate: 0 } });
+  assert.equal(result.totalTrades, 0);
 });

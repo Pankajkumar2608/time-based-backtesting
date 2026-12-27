@@ -41,9 +41,9 @@ export interface CombinedLeg {
 export interface CombinedExitInput {
   risk: Pick<GroupRiskControl & PortfolioRiskControls, "maxLoss" | "maxProfit" | "trailing">;
   legs: CombinedLeg[];
-  /** Net P&L if every open leg were worth zero premium. */
+  /** P&L if every open leg were worth zero premium. */
   base: number;
-  /** Best net P&L before this candle. */
+  /** Best P&L before this candle. */
   peak: number;
   /** A leg already closed inside this candle, so its open/high/low may predate the current legs. */
   closeOnly: boolean;

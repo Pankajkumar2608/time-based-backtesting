@@ -398,7 +398,7 @@ The simulator runs on the union of underlying-index timestamps. At each minute i
 
 1-minute OHLC cannot establish the order of movements inside a candle. If both a stop and target lie inside the same bar, the default is conservative stop-first and an `AMBIGUOUS_INTRABAR_STOP_TARGET` warning is emitted. This is not tick-accurate execution. For tick-perfect ordering, a future tick/trade replay adapter is required.
 
-Market entries use the candle open plus adverse configurable slippage. A stop/target uses the configured trigger price (with gap handling) plus adverse slippage. A limit orderbook queue model is not currently implemented; do not interpret this as maker queue simulation.
+Market entries use the candle open. A stop/target uses the configured trigger price (with gap handling). Slippage is a separate cost per trade, deducted from net P&L like fees; it does not change any price (ADR 0005). A limit orderbook queue model is not currently implemented; do not interpret this as maker queue simulation.
 
 Missing option candles are never silently forward-filled for entries or stop triggers. A multi-leg package is rejected atomically if any leg lacks the entry candle. Last known traded close can be used for mark-to-market or a forced close with an explicit warning where applicable.
 

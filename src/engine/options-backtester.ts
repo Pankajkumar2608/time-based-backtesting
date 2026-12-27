@@ -44,6 +44,7 @@ interface EvaluationContext {
   event?: { closeReason: ExitReason; closedGroupId: string; closedLegId: string };
   realizedGrossPnl: number;
   totalFees: number;
+  totalSlippage: number;
   startingCapital: number;
   quoteToAccountFx: number;
   timezone: string;
@@ -92,6 +93,7 @@ interface SimulationState {
   nextId: number;
   realizedGrossPnl: number;
   totalFees: number;
+  totalSlippage: number;
   highestNetPnl: number;
   warnedMissingOption: Set<string>;
   tradingHalted: boolean;
@@ -124,6 +126,7 @@ export class OptionsBacktester {
       nextId: 1,
       realizedGrossPnl: 0,
       totalFees: 0,
+      totalSlippage: 0,
       highestNetPnl: 0,
       warnedMissingOption: new Set(),
       tradingHalted: false,
@@ -219,6 +222,7 @@ export class OptionsBacktester {
       realizedGrossPnl: state.realizedGrossPnl,
       unrealizedPnl,
       totalFees: state.totalFees,
+      totalSlippage: state.totalSlippage,
       netPnl,
       returnPct: strategy.startingCapital === 0 ? 0 : (netPnl / strategy.startingCapital) * 100,
       maxDrawdown,
@@ -480,7 +484,7 @@ export class OptionsBacktester {
     const fx = strategy.margin?.quoteToAccountFx ?? 1;
     const priced = resolved.map((item) => ({
       ...item,
-      fillPrice: this.applySlippage(item.candle.open, item.instrument.tickSize, item.definition.side, strategy.execution?.slippageBps ?? 0),
+      fillPrice: this.roundToTick(item.candle.open, item.instrument.tickSize, item.definition.side),
     }));
     const sizingLegs = priced.map((item) => ({
       id: item.definition.id,
@@ -500,11 +504,13 @@ export class OptionsBacktester {
     const proposedPositions: BacktestPosition[] = [];
     const proposedFills: Fill[] = [];
     let proposedFees = 0;
+    let proposedSlippage = 0;
     for (const [index, item] of priced.entries()) {
       const contracts = sized[index]!;
       const liquidity = item.definition.liquidity ?? strategy.execution?.defaultLiquidity ?? "taker";
       const fillPrice = item.fillPrice;
       const fee = this.calculateFee(timestamp, item.instrument, item.spot, fillPrice, contracts, liquidity, strategy);
+      const slippage = this.slippageCost(fillPrice, contracts, item.instrument, strategy);
       const position: BacktestPosition = {
         id: `pos-${state.nextId++}`,
         groupId,
@@ -516,6 +522,7 @@ export class OptionsBacktester {
         entryPrice: fillPrice,
         entrySpotPrice: item.spot,
         entryFeeRemaining: fee.totalFee,
+        entrySlippageRemaining: slippage,
         risk: item.definition.risk ?? {},
         groupRisk: effectiveGroupRisk,
         liquidity,
@@ -526,6 +533,7 @@ export class OptionsBacktester {
       };
       proposedPositions.push(position);
       proposedFees += fee.totalFee;
+      proposedSlippage += slippage;
       proposedFills.push(this.makeFill(state, {
         timestamp,
         symbol: item.instrument.symbol,
@@ -538,13 +546,14 @@ export class OptionsBacktester {
         spotPrice: item.spot,
         liquidity,
         fee,
+        slippage,
       }));
     }
 
     if (strategy.margin?.enabled !== false && strategy.margin?.maxMarginUtilization !== undefined) {
       const allPositions = [...state.positions, ...proposedPositions];
       const projectedMargin = this.calculateUsedMargin(strategy, allPositions);
-      const projectedEquity = strategy.startingCapital + state.realizedGrossPnl - state.totalFees
+      const projectedEquity = strategy.startingCapital + state.realizedGrossPnl - state.totalFees - state.totalSlippage
         + this.calculateUnrealizedPnl(allPositions, strategy.margin?.quoteToAccountFx ?? 1);
       const utilization = projectedEquity > 0 ? projectedMargin / projectedEquity : Number.POSITIVE_INFINITY;
       if (utilization > strategy.margin.maxMarginUtilization) {
@@ -560,6 +569,7 @@ export class OptionsBacktester {
     }
     state.positions.push(...proposedPositions);
     state.totalFees += proposedFees;
+    state.totalSlippage += proposedSlippage;
     state.fills.push(...proposedFills);
     state.entryCountByDate.set(sessionDate, count + 1);
     if (resolved.some((item) => item.definition.selector.underlying !== firstUnderlying)) {
@@ -907,11 +917,10 @@ export class OptionsBacktester {
       const markTriggeredFill = trigger.triggerSource === "mark" && tradedCandle
         ? (closingSide === "buy" ? tradedCandle.high : tradedCandle.low)
         : trigger.triggerPrice;
-      const priceBeforeSlippage = markTriggeredFill || fillReference;
       if (trigger.triggerSource === "mark") {
         this.warn(state, "MARK_TRIGGER_TRADE_FILL_PROXY", `Risk was triggered by mark price for ${position.instrument.symbol}; fill uses the adverse traded-candle extreme because mark price is not an executable quote. Tick/order-book replay is required for exact fill reconstruction.`, timestamp, position.instrument.symbol);
       }
-      const fillPrice = this.applySlippage(priceBeforeSlippage, position.instrument.tickSize, closingSide, strategy.execution?.slippageBps ?? 0);
+      const fillPrice = this.roundToTick(markTriggeredFill || fillReference, position.instrument.tickSize, closingSide);
       const spot = position.latestSpotPrice || position.entrySpotPrice;
       this.closeOnePosition(position, position.contracts, fillPrice, spot, timestamp, trigger.reason, "taker", market, strategy, state, candles, trigger.ambiguous);
     }
@@ -944,7 +953,7 @@ export class OptionsBacktester {
       const requested = action.contracts ?? position.contracts;
       const quantity = Math.min(position.contracts, requested);
       const closingSide = position.side === "buy" ? "sell" : "buy";
-      const fillPrice = this.applySlippage(price, position.instrument.tickSize, closingSide, strategy.execution?.slippageBps ?? 0);
+      const fillPrice = this.roundToTick(price, position.instrument.tickSize, closingSide);
       this.closeOnePosition(
         position,
         quantity,
@@ -987,13 +996,18 @@ export class OptionsBacktester {
       ? spotPrice * closeContracts * existing.instrument.contractMultiplier * (strategy.margin?.liquidationPenaltyRate ?? 0) * fx
       : 0;
     const exitCharges = fee.totalFee + liquidationPenalty;
+    const entrySlippage = (existing.entrySlippageRemaining ?? 0) * (closeContracts / existing.contracts);
+    // Cash settlement is not an order, so it has no slippage.
+    const exitSlippage = reason === "expiry_settlement" ? 0 : this.slippageCost(price, closeContracts, existing.instrument, strategy);
     const direction = existing.side === "buy" ? 1 : -1;
     const grossPnl = (price - existing.entryPrice) * closeContracts * existing.instrument.contractMultiplier * direction * fx;
-    const netPnl = grossPnl - allocatedEntryFee - exitCharges;
+    const netPnl = grossPnl - allocatedEntryFee - exitCharges - entrySlippage - exitSlippage;
     state.realizedGrossPnl += grossPnl;
-    state.groupRealized.set(existing.groupId, (state.groupRealized.get(existing.groupId) ?? 0) + netPnl);
+    state.groupRealized.set(existing.groupId, (state.groupRealized.get(existing.groupId) ?? 0) + grossPnl);
     state.totalFees += exitCharges;
+    state.totalSlippage += exitSlippage;
     existing.entryFeeRemaining -= allocatedEntryFee;
+    existing.entrySlippageRemaining = (existing.entrySlippageRemaining ?? 0) - entrySlippage;
     existing.contracts -= closeContracts;
 
     state.fills.push(this.makeFill(state, {
@@ -1008,6 +1022,7 @@ export class OptionsBacktester {
       spotPrice,
       liquidity,
       fee,
+      slippage: exitSlippage,
       liquidationPenalty,
       reason,
     }));
@@ -1027,6 +1042,7 @@ export class OptionsBacktester {
       grossPnl,
       entryFee: allocatedEntryFee,
       exitFee: exitCharges,
+      slippage: entrySlippage + exitSlippage,
       netPnl,
       exitReason: reason,
       ambiguousIntrabar: ambiguous,
@@ -1173,11 +1189,11 @@ export class OptionsBacktester {
     const evaluate = (
       risk: GroupRiskControl | PortfolioRiskControls,
       positions: BacktestPosition[],
-      realizedNet: number,
+      realized: number,
       peak: number,
       closeOnly: boolean,
     ): CombinedExitResult => {
-      let base = realizedNet;
+      let base = realized;
       const legs = positions.map((position) => {
         const symbol = position.instrument.symbol;
         const unit = position.contracts * position.instrument.contractMultiplier * (position.side === "buy" ? 1 : -1) * fx;
@@ -1204,19 +1220,19 @@ export class OptionsBacktester {
       groups.set(position.groupId, group);
     }
     for (const [groupId, positions] of groups) {
-      const realized = (state.groupRealized.get(groupId) ?? 0) - (state.groupRealizedBaseline.get(groupId) ?? 0)
-        - positions.reduce((sum, position) => sum + position.entryFeeRemaining, 0);
+      // Entry and exit prices only: fees and slippage are deducted from the finished trade, never from its stop or target.
+      const realized = (state.groupRealized.get(groupId) ?? 0) - (state.groupRealizedBaseline.get(groupId) ?? 0);
       const legClosed = state.trades.slice(tradesBeforeRisk).some((trade) => trade.groupId === groupId);
       const { peak, exit } = evaluate(positions[0]!.groupRisk!, positions, realized, state.highestGroupPnl.get(groupId) ?? Number.NEGATIVE_INFINITY, legClosed);
       state.highestGroupPnl.set(groupId, peak);
       if (!exit) continue;
       if (exit.ambiguous) warnAmbiguous(`group ${groupId}`);
-      this.warn(state, "GROUP_RISK_EXIT", `Group ${groupId} net P&L reached its configured risk threshold (${exit.pnl.toFixed(4)} ${strategy.currency}); closed inside this minute.`, timestamp);
+      this.warn(state, "GROUP_RISK_EXIT", `Group ${groupId} P&L before costs reached its configured risk threshold (${exit.pnl.toFixed(4)} ${strategy.currency}); closed inside this minute.`, timestamp);
       this.closeMatchingPositions({ type: "close_position", groupId, reason: exit.reason }, timestamp, market, strategy, state, candles, exit.pick, exit.ambiguous);
     }
 
     if (!strategy.risk || !state.positions.length) return;
-    const { peak, exit } = evaluate(strategy.risk, state.positions, state.realizedGrossPnl - state.totalFees, state.highestNetPnl, state.trades.length > tradesBeforeRisk);
+    const { peak, exit } = evaluate(strategy.risk, state.positions, state.realizedGrossPnl - state.totalFees - state.totalSlippage, state.highestNetPnl, state.trades.length > tradesBeforeRisk);
     state.highestNetPnl = peak;
     if (!exit) return;
     if (exit.ambiguous) warnAmbiguous("the whole strategy");
@@ -1228,21 +1244,21 @@ export class OptionsBacktester {
     const fx = strategy.margin?.quoteToAccountFx ?? 1;
     const unrealizedPnl = this.calculateUnrealizedPnl(state.positions, fx);
     const usedMargin = this.calculateUsedMargin(strategy, state.positions);
-    const balance = strategy.startingCapital + state.realizedGrossPnl - state.totalFees;
+    const balance = strategy.startingCapital + state.realizedGrossPnl - state.totalFees - state.totalSlippage;
     state.equityCurve.push({
       timestamp,
       balance,
       realizedPnl: state.realizedGrossPnl,
       unrealizedPnl,
       fees: state.totalFees,
-      netPnl: state.realizedGrossPnl + unrealizedPnl - state.totalFees,
+      netPnl: state.realizedGrossPnl + unrealizedPnl - state.totalFees - state.totalSlippage,
       equity: balance + unrealizedPnl,
       usedMargin,
     });
   }
 
   private calculateEquity(strategy: BacktestStrategy, state: SimulationState): number {
-    return strategy.startingCapital + state.realizedGrossPnl - state.totalFees
+    return strategy.startingCapital + state.realizedGrossPnl - state.totalFees - state.totalSlippage
       + this.calculateUnrealizedPnl(state.positions, strategy.margin?.quoteToAccountFx ?? 1);
   }
 
@@ -1280,7 +1296,7 @@ export class OptionsBacktester {
   private currentNetPnl(strategy: BacktestStrategy, state: SimulationState): number {
     return state.realizedGrossPnl
       + this.calculateUnrealizedPnl(state.positions, strategy.margin?.quoteToAccountFx ?? 1)
-      - state.totalFees;
+      - state.totalFees - state.totalSlippage;
   }
 
   private calculateMaxDrawdown(startingCapital: number, curve: EquityPoint[]): number {
@@ -1331,14 +1347,18 @@ export class OptionsBacktester {
     };
   }
 
-  private applySlippage(price: number, tickSize: number, orderSide: "buy" | "sell", slippageBps: number): number {
-    if (!Number.isFinite(slippageBps) || slippageBps < 0) throw new RangeError("slippageBps must be non-negative");
+  private roundToTick(price: number, tickSize: number, orderSide: "buy" | "sell"): number {
     if (!Number.isFinite(tickSize) || tickSize <= 0) throw new RangeError("tickSize must be a positive number");
-    const adjusted = price * (1 + (orderSide === "buy" ? 1 : -1) * slippageBps / 10_000);
-    const ticks = adjusted / tickSize;
+    const ticks = price / tickSize;
     const roundedTicks = orderSide === "buy" ? Math.ceil(ticks - 1e-10) : Math.floor(ticks + 1e-10);
     const decimals = Math.max(0, Math.min(12, Math.ceil(-Math.log10(tickSize) - 1e-12)));
     return Math.max(tickSize, Number((roundedTicks * tickSize).toFixed(decimals)));
+  }
+
+  /** Slippage of one order in account currency. */
+  private slippageCost(price: number, contracts: number, instrument: OptionInstrument, strategy: BacktestStrategy): number {
+    return price * (strategy.execution?.slippageBps ?? 0) / 10_000
+      * contracts * instrument.contractMultiplier * (strategy.margin?.quoteToAccountFx ?? 1);
   }
 
   private makeFill(
@@ -1355,6 +1375,7 @@ export class OptionsBacktester {
       spotPrice: number;
       liquidity: Liquidity;
       fee: ReturnType<typeof calculateDeltaIndiaOptionFee>;
+      slippage: number;
       liquidationPenalty?: number;
       reason?: ExitReason;
     },
@@ -1372,6 +1393,7 @@ export class OptionsBacktester {
       spotPrice: input.spotPrice,
       liquidity: input.liquidity,
       fee: input.fee.totalFee + (input.liquidationPenalty ?? 0),
+      slippage: input.slippage,
       feeBreakdown: {
         notional: input.fee.notional,
         premiumValue: input.fee.premiumValue,
@@ -1401,6 +1423,7 @@ export class OptionsBacktester {
       event,
       realizedGrossPnl: state.realizedGrossPnl,
       totalFees: state.totalFees,
+      totalSlippage: state.totalSlippage,
       startingCapital: strategy.startingCapital,
       quoteToAccountFx: strategy.margin?.quoteToAccountFx ?? 1,
       timezone: strategy.timezone,
@@ -1424,7 +1447,7 @@ export class OptionsBacktester {
   private assumptions(dataset: MarketDataset, strategy: BacktestStrategy): string[] {
     const assumptions = [
       "Clock times are Indian Standard Time. Delta India options cash-settle at 17:30 IST (XAUT at 21:30); there is no early exercise.",
-      "Scheduled market orders fill at the opening price of the matching 1-minute candle plus configured adverse slippage and tick rounding.",
+      "Scheduled market orders fill at the opening price of the matching 1-minute candle, rounded to the tick. Slippage is a separate cost deducted from each trade's P&L; it never moves entry, exit, stop or target prices.",
       "Intrabar stop/target ordering cannot be inferred from 1-minute OHLC; stop-first is the default conservative tie-breaker.",
       "Delta India options fee defaults: 0.010% of underlying notional, capped at 3.5% of premium, plus 18% GST.",
       "Expiry uses the exchange settlement_price when present. If it is absent, the engine estimates intrinsic value from the prior 30 one-minute index closes and labels that approximation.",
@@ -1437,7 +1460,7 @@ export class OptionsBacktester {
       assumptions.push("Risk-% sizing uses account equity at entry and each stop's exact level; contracts are rounded down, and gaps past a stop or fees can lose more than the planned risk.");
     }
     if (opens.some((action) => action.groupRisk?.maxLossPctOfPremium !== undefined)) {
-      assumptions.push("Combined-premium stop-loss is checked inside each 1-minute candle (net of entry fees) and closes all legs where the combined loss crosses the limit, plus slippage; the path inside the candle is estimated.");
+      assumptions.push("Combined-premium stop-loss is checked inside each 1-minute candle (entry and exit prices only, before fees and slippage) and closes all legs where the combined loss crosses the limit; the path inside the candle is estimated.");
     }
     if (dataset.source !== "delta") assumptions.push("Dataset source is not Delta historical data; results are only as realistic as the supplied custom/synthetic candles.");
     if (strategy.margin?.quoteToAccountFx !== undefined && strategy.margin.quoteToAccountFx !== 1) {
@@ -1736,7 +1759,7 @@ function resolveOperand(operand: Operand, context: EvaluationContext): Scalar {
         return sum + ((position.latestMarkPremium ?? position.latestPremium) - position.entryPrice)
           * position.contracts * position.instrument.contractMultiplier * sign * context.quoteToAccountFx;
       }, 0);
-      const net = context.realizedGrossPnl + unrealized - context.totalFees;
+      const net = context.realizedGrossPnl + unrealized - context.totalFees - context.totalSlippage;
       switch (operand.field) {
         case "realizedPnl": return context.realizedGrossPnl;
         case "unrealizedPnl": return unrealized;
