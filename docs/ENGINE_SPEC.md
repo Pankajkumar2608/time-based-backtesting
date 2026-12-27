@@ -37,7 +37,7 @@ All timestamps are UTC epoch milliseconds. Rule schedules specify an IANA timezo
 4. Evaluate local-time rules.
 5. Evaluate per-leg intrabar stop / target / trail against configured traded or mark OHLC.
 6. Refresh position marks and unrealized P&L.
-7. Apply group and portfolio risk controls and estimated maintenance-margin checks.
+7. Apply group and portfolio risk controls inside this candle (ADR 0004), then the estimated maintenance-margin check on what is still open (liquidation closes at the next minute open).
 8. Record account equity / margin state.
 9. Evaluate bar-close rules using the just-completed candle; queue their actions for the next minute.
 
@@ -64,7 +64,7 @@ Expiry selection is deterministic and uses only contracts listed and present in 
 - Per-leg trailing stop is computed from the best favourable premium observed before the current candle. This deliberately avoids assuming an intrabar high/low order that OHLC does not establish.
 - Group-level max loss/profit/trailing are computed from the group net P&L, including realized portions and remaining open legs.
 - Portfolio-level max loss/profit/trailing operate across strategy P&L.
-- Risk actions close affected positions at the next simulated order execution event according to current engine scheduling rules.
+- Group and portfolio exits fill in the same candle, where combined P&L crosses the limit (or at the open on a gap), plus slippage. See ADR 0004.
 
 ## Fill model
 

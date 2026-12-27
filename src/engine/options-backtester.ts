@@ -3,6 +3,7 @@ import { settlementSeries } from "../data/series-names";
 import { calculateDeltaIndiaOptionFee } from "../exchange/delta-fees";
 import { onStrikeGrid, roundToStrikeGrid, strikeStep } from "../exchange/delta-india-strikes";
 import { localClockParts } from "../utils/time";
+import { AT_OPEN, combinedExit, pickPrice, type CandlePick, type CombinedExitResult } from "./combined-exit";
 import type {
   BacktestPosition,
   BacktestResult,
@@ -21,6 +22,7 @@ import type {
   OptionLegDefinition,
   PositionSizing,
   SkippedEntries,
+  PortfolioRiskControls,
   PremiumRiskControl,
   RuleTrigger,
   StrategyAction,
@@ -91,14 +93,12 @@ interface SimulationState {
   realizedGrossPnl: number;
   totalFees: number;
   highestNetPnl: number;
-  portfolioRiskExitQueued: boolean;
   warnedMissingOption: Set<string>;
   tradingHalted: boolean;
   liquidationQueued: boolean;
   highestGroupPnl: Map<string, number>;
   groupRealizedBaseline: Map<string, number>;
   groupRealized: Map<string, number>;
-  queuedGroupRiskExits: Set<string>;
   now: number;
 }
 
@@ -125,14 +125,12 @@ export class OptionsBacktester {
       realizedGrossPnl: 0,
       totalFees: 0,
       highestNetPnl: 0,
-      portfolioRiskExitQueued: false,
       warnedMissingOption: new Set(),
       tradingHalted: false,
       liquidationQueued: false,
       highestGroupPnl: new Map(),
       groupRealizedBaseline: new Map(),
       groupRealized: new Map(),
-      queuedGroupRiskExits: new Set(),
       now: strategy.startAt,
     };
 
@@ -185,9 +183,11 @@ export class OptionsBacktester {
       this.executePendingActions(timestamp, market, strategy, state, currentUnderlyingCandles);
       this.handleMissedSchedules(missed, timestamp, market, strategy, state, currentUnderlyingCandles);
       this.fireTimeRules(timestamp, market, strategy, state, currentUnderlyingCandles);
+      const tradesBeforeRisk = state.trades.length;
       this.processIntrabarRisk(timestamp, market, strategy, state, currentUnderlyingCandles);
       this.refreshPositionMarks(timestamp, market, strategy, state);
-      this.applyPortfolioRisk(timestamp, strategy, state);
+      this.applyCombinedRisk(timestamp, market, strategy, state, currentUnderlyingCandles, tradesBeforeRisk);
+      this.checkMaintenanceMargin(timestamp, strategy, state);
       this.recordEquity(timestamp, strategy, state);
       this.fireBarCloseRules(timestamp + MINUTE_MS, market, strategy, state, currentUnderlyingCandles);
     }
@@ -413,7 +413,7 @@ export class OptionsBacktester {
     ruleId: string,
     sizing?: PositionSizing,
   ): void {
-    if (state.tradingHalted || state.queuedGroupRiskExits.has(groupId)) return;
+    if (state.tradingHalted) return;
     validateGroupRisk(groupRisk, groupId);
     validateSizing(sizing, groupId);
     if (!legDefinitions.length) throw new Error(`Rule ${ruleId} tried to open an empty position group`);
@@ -924,6 +924,8 @@ export class OptionsBacktester {
     strategy: BacktestStrategy,
     state: SimulationState,
     candles: Map<string, Candle>,
+    pick: CandlePick = AT_OPEN,
+    ambiguous = false,
   ): void {
     const matching = state.positions.filter((position) =>
       (action.groupId === undefined || position.groupId === action.groupId)
@@ -932,13 +934,13 @@ export class OptionsBacktester {
     for (const position of [...matching]) {
       const candle = market.candle("traded", position.instrument.symbol, timestamp);
       const previous = state.lastOptionCloses.get(position.instrument.symbol);
-      const price = candle?.open ?? previous ?? position.latestPremium;
+      const price = (candle && pickPrice(candle, position.instrument.right, pick)) ?? previous ?? position.latestPremium;
       const lastTradedAt = candle ? timestamp : market.candleAtOrBefore("traded", position.instrument.symbol, timestamp)?.timestamp;
       if (lastTradedAt === undefined || timestamp - lastTradedAt > TOLERATED_GAP_MINUTES * MINUTE_MS) {
         this.warn(state, "CLOSE_WITH_STALE_PRICE", `Closing ${position.instrument.symbol} without a current candle; last available traded close was used.`, timestamp, position.instrument.symbol);
       }
       const underlying = market.candleAtOrBefore("underlying", position.instrument.underlying, timestamp);
-      const spot = underlying?.open ?? position.latestSpotPrice;
+      const spot = underlying ? pickPrice(underlying, "call", pick) : position.latestSpotPrice;
       const requested = action.contracts ?? position.contracts;
       const quantity = Math.min(position.contracts, requested);
       const closingSide = position.side === "buy" ? "sell" : "buy";
@@ -955,7 +957,7 @@ export class OptionsBacktester {
         strategy,
         state,
         candles,
-        false,
+        ambiguous,
       );
     }
   }
@@ -1036,7 +1038,6 @@ export class OptionsBacktester {
       if (!state.positions.some((item) => item.groupId === existing.groupId)) {
         state.highestGroupPnl.delete(existing.groupId);
         state.groupRealizedBaseline.delete(existing.groupId);
-        state.queuedGroupRiskExits.delete(existing.groupId);
       }
       this.firePositionClosedRules(timestamp, {
         closeReason: reason,
@@ -1141,52 +1142,60 @@ export class OptionsBacktester {
     }
   }
 
-  private applyPortfolioRisk(timestamp: number, strategy: BacktestStrategy, state: SimulationState): void {
-    if (!state.positions.length || state.portfolioRiskExitQueued) return;
-
+  private checkMaintenanceMargin(timestamp: number, strategy: BacktestStrategy, state: SimulationState): void {
+    if (!state.positions.length || strategy.margin?.enabled === false || state.liquidationQueued) return;
     // Delta's full portfolio margin/risk engine is proprietary and is not reconstructed here.
     // A user-supplied maintenance rate enables a transparent conservative approximation.
     const hasMaintenanceModel = state.positions.some((position) => position.side === "sell"
       && (position.instrument.maintenanceMarginRate !== undefined || strategy.margin?.shortMaintenanceMarginRate !== undefined));
-    if (strategy.margin?.enabled !== false && hasMaintenanceModel && !state.liquidationQueued) {
-      const maintenanceMargin = this.calculateMaintenanceMargin(strategy, state.positions);
-      const equity = strategy.startingCapital + this.currentNetPnl(strategy, state);
-      if (maintenanceMargin > 0 && equity <= maintenanceMargin) {
-        state.pending.push({ at: timestamp + MINUTE_MS, actions: [{ type: "close_position", reason: "liquidation" }], ruleId: "estimated-maintenance-margin-liquidation" });
-        state.liquidationQueued = true;
-        state.tradingHalted = true;
-        this.warn(state, "ESTIMATED_LIQUIDATION", `Equity ${equity.toFixed(4)} is at or below estimated maintenance margin ${maintenanceMargin.toFixed(4)}. Positions are scheduled to close at the next available minute open; this is not Delta's proprietary liquidation calculation.`, timestamp);
-        return;
-      }
-    }
-
-    this.applyGroupRisk(timestamp, strategy, state);
-
-    const risk = strategy.risk;
-    if (!risk || state.portfolioRiskExitQueued) return;
-    const netPnl = this.currentNetPnl(strategy, state);
-    if (risk.trailing) {
-      state.highestNetPnl = Math.max(state.highestNetPnl, netPnl);
-      if (state.highestNetPnl >= risk.trailing.activationProfit
-        && netPnl <= state.highestNetPnl - risk.trailing.giveback) {
-        state.pending.push({ at: timestamp + MINUTE_MS, actions: [{ type: "close_position", reason: "strategy_stop_loss" }], ruleId: "portfolio-trailing-exit" });
-        state.portfolioRiskExitQueued = true;
-        state.tradingHalted = true;
-        return;
-      }
-    }
-    if (risk.maxLoss !== undefined && netPnl <= -Math.abs(risk.maxLoss)) {
-      state.pending.push({ at: timestamp + MINUTE_MS, actions: [{ type: "close_position", reason: "strategy_stop_loss" }], ruleId: "portfolio-max-loss" });
-      state.portfolioRiskExitQueued = true;
+    if (!hasMaintenanceModel) return;
+    const maintenanceMargin = this.calculateMaintenanceMargin(strategy, state.positions);
+    const equity = strategy.startingCapital + this.currentNetPnl(strategy, state);
+    if (maintenanceMargin > 0 && equity <= maintenanceMargin) {
+      state.pending.push({ at: timestamp + MINUTE_MS, actions: [{ type: "close_position", reason: "liquidation" }], ruleId: "estimated-maintenance-margin-liquidation" });
+      state.liquidationQueued = true;
       state.tradingHalted = true;
-    } else if (risk.maxProfit !== undefined && netPnl >= Math.abs(risk.maxProfit)) {
-      state.pending.push({ at: timestamp + MINUTE_MS, actions: [{ type: "close_position", reason: "strategy_take_profit" }], ruleId: "portfolio-max-profit" });
-      state.portfolioRiskExitQueued = true;
-      state.tradingHalted = true;
+      this.warn(state, "ESTIMATED_LIQUIDATION", `Equity ${equity.toFixed(4)} is at or below estimated maintenance margin ${maintenanceMargin.toFixed(4)}. Positions are scheduled to close at the next available minute open; this is not Delta's proprietary liquidation calculation.`, timestamp);
     }
   }
 
-  private applyGroupRisk(timestamp: number, strategy: BacktestStrategy, state: SimulationState): void {
+  /** Group, then portfolio stop / target / trail, tested inside the candle as live tests them on ticks. */
+  private applyCombinedRisk(
+    timestamp: number,
+    market: MarketDataBook,
+    strategy: BacktestStrategy,
+    state: SimulationState,
+    candles: Map<string, Candle>,
+    tradesBeforeRisk: number,
+  ): void {
+    const fx = strategy.margin?.quoteToAccountFx ?? 1;
+    const targetFirst = strategy.execution?.stopAndTargetConflict === "target_first";
+    const evaluate = (
+      risk: GroupRiskControl | PortfolioRiskControls,
+      positions: BacktestPosition[],
+      realizedNet: number,
+      peak: number,
+      closeOnly: boolean,
+    ): CombinedExitResult => {
+      let base = realizedNet;
+      const legs = positions.map((position) => {
+        const symbol = position.instrument.symbol;
+        const unit = position.contracts * position.instrument.contractMultiplier * (position.side === "buy" ? 1 : -1) * fx;
+        base -= position.entryPrice * unit;
+        // Same price as unrealized P&L (and live): mark, else traded, else the last known premium.
+        const last = position.latestPremium;
+        const candle = market.candle("mark", symbol, timestamp) ?? market.candle("traded", symbol, timestamp)
+          ?? { open: last, high: last, low: last, close: last };
+        return { right: position.instrument.right, candle, unit };
+      });
+      return combinedExit({ risk, legs, base, peak, closeOnly, targetFirst });
+    };
+    const warnAmbiguous = (scope: string) => state.warnings.push({
+      code: "AMBIGUOUS_INTRABAR_STOP_TARGET",
+      message: `Both combined stop and target were inside the same 1-minute candle for ${scope}; ${targetFirst ? "target_first" : "stop_first"} policy was applied.`,
+      timestamp,
+    });
+
     const groups = new Map<string, BacktestPosition[]>();
     for (const position of state.positions) {
       if (!position.groupRisk) continue;
@@ -1194,40 +1203,25 @@ export class OptionsBacktester {
       group.push(position);
       groups.set(position.groupId, group);
     }
-    const fx = strategy.margin?.quoteToAccountFx ?? 1;
     for (const [groupId, positions] of groups) {
-      if (state.queuedGroupRiskExits.has(groupId)) continue;
-      const risk = positions[0]!.groupRisk!;
-      const realizedSinceEntry = (state.groupRealized.get(groupId) ?? 0)
-        - (state.groupRealizedBaseline.get(groupId) ?? 0);
-      const openGross = this.calculateUnrealizedPnl(positions, fx);
-      const remainingEntryFees = positions.reduce((sum, position) => sum + position.entryFeeRemaining, 0);
-      const groupNetPnl = realizedSinceEntry + openGross - remainingEntryFees;
-      let exitReason: ExitReason | undefined;
-
-      if (risk.trailing) {
-        const peak = Math.max(state.highestGroupPnl.get(groupId) ?? Number.NEGATIVE_INFINITY, groupNetPnl);
-        state.highestGroupPnl.set(groupId, peak);
-        if (peak >= risk.trailing.activationProfit && groupNetPnl <= peak - risk.trailing.giveback) {
-          exitReason = "strategy_stop_loss";
-        }
-      }
-      if (!exitReason && risk.maxLoss !== undefined && groupNetPnl <= -Math.abs(risk.maxLoss)) {
-        exitReason = "strategy_stop_loss";
-      }
-      if (!exitReason && risk.maxProfit !== undefined && groupNetPnl >= Math.abs(risk.maxProfit)) {
-        exitReason = "strategy_take_profit";
-      }
-      if (exitReason) {
-        state.pending.push({
-          at: timestamp + MINUTE_MS,
-          actions: [{ type: "close_position", groupId, reason: exitReason }],
-          ruleId: `group-risk:${groupId}`,
-        });
-        state.queuedGroupRiskExits.add(groupId);
-        this.warn(state, "GROUP_RISK_EXIT_QUEUED", `Group ${groupId} net P&L reached its configured risk threshold (${groupNetPnl.toFixed(4)} ${strategy.currency}); closing at the next available minute open.`, timestamp);
-      }
+      const realized = (state.groupRealized.get(groupId) ?? 0) - (state.groupRealizedBaseline.get(groupId) ?? 0)
+        - positions.reduce((sum, position) => sum + position.entryFeeRemaining, 0);
+      const legClosed = state.trades.slice(tradesBeforeRisk).some((trade) => trade.groupId === groupId);
+      const { peak, exit } = evaluate(positions[0]!.groupRisk!, positions, realized, state.highestGroupPnl.get(groupId) ?? Number.NEGATIVE_INFINITY, legClosed);
+      state.highestGroupPnl.set(groupId, peak);
+      if (!exit) continue;
+      if (exit.ambiguous) warnAmbiguous(`group ${groupId}`);
+      this.warn(state, "GROUP_RISK_EXIT", `Group ${groupId} net P&L reached its configured risk threshold (${exit.pnl.toFixed(4)} ${strategy.currency}); closed inside this minute.`, timestamp);
+      this.closeMatchingPositions({ type: "close_position", groupId, reason: exit.reason }, timestamp, market, strategy, state, candles, exit.pick, exit.ambiguous);
     }
+
+    if (!strategy.risk || !state.positions.length) return;
+    const { peak, exit } = evaluate(strategy.risk, state.positions, state.realizedGrossPnl - state.totalFees, state.highestNetPnl, state.trades.length > tradesBeforeRisk);
+    state.highestNetPnl = peak;
+    if (!exit) return;
+    if (exit.ambiguous) warnAmbiguous("the whole strategy");
+    state.tradingHalted = true;
+    this.closeMatchingPositions({ type: "close_position", reason: exit.reason }, timestamp, market, strategy, state, candles, exit.pick, exit.ambiguous);
   }
 
   private recordEquity(timestamp: number, strategy: BacktestStrategy, state: SimulationState): void {
@@ -1443,7 +1437,7 @@ export class OptionsBacktester {
       assumptions.push("Risk-% sizing uses account equity at entry and each stop's exact level; contracts are rounded down, and gaps past a stop or fees can lose more than the planned risk.");
     }
     if (opens.some((action) => action.groupRisk?.maxLossPctOfPremium !== undefined)) {
-      assumptions.push("Combined-premium stop-loss is checked on each 1-minute close (net of fees) and closes all legs at the next minute's open.");
+      assumptions.push("Combined-premium stop-loss is checked inside each 1-minute candle (net of entry fees) and closes all legs where the combined loss crosses the limit, plus slippage; the path inside the candle is estimated.");
     }
     if (dataset.source !== "delta") assumptions.push("Dataset source is not Delta historical data; results are only as realistic as the supplied custom/synthetic candles.");
     if (strategy.margin?.quoteToAccountFx !== undefined && strategy.margin.quoteToAccountFx !== 1) {

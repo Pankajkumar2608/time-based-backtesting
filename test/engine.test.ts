@@ -549,9 +549,9 @@ test("multi-leg group stop-loss measures combined net P&L and closes every leg t
   const result = new OptionsBacktester().run(dataset, strategy);
   assert.equal(result.totalTrades, 2);
   assert.ok(result.trades.every((trade) => trade.exitReason === "strategy_stop_loss"));
-  assert.ok(result.trades.every((trade) => trade.exitAt === t0 + 2 * 60_000));
+  assert.ok(result.trades.every((trade) => trade.exitAt === t0 + 60_000));
   assert.equal(result.openPositions.length, 0);
-  assert.ok(result.warnings.some((warning) => warning.code === "GROUP_RISK_EXIT_QUEUED"));
+  assert.ok(result.warnings.some((warning) => warning.code === "GROUP_RISK_EXIT"));
 });
 
 test("quote-to-account FX converts P&L and fees consistently", () => {
@@ -1278,11 +1278,60 @@ test("risk sizing skips the entry when the budget is below one contract", () => 
 });
 
 test("combined-premium stop-loss closes both legs once the package loses that share of premium", () => {
-  // Premium 10 + 10 = 20. A 50% stop = 10 loss. Call jumps to 21 at minute 1 close → loss 11 → exit next open.
-  const callBars = [candle(t0, 10), candle(t0 + 60_000, 10, 21, 10, 21), candle(t0 + 120_000, 21), candle(t0 + 180_000, 21)];
+  // Premium 10 + 10 = 20. A 50% stop = 10 loss. Call runs to 21 inside minute 1 → exit where the loss is 10, at 20, not at the close (21).
+  const callBars = [candle(t0, 10), candle(t0 + 60_000, 10, 21, 10, 21), candle(t0 + 120_000, 30), candle(t0 + 180_000, 30)];
   const result = strangleRun({ callBars, putBars: flat(10), groupRisk: { maxLossPctOfPremium: 0.5 } });
   assert.equal(result.totalTrades, 2);
-  assert.ok(result.trades.every((trade) => trade.exitReason === "strategy_stop_loss" && trade.exitAt === t0 + 120_000));
+  assert.ok(result.trades.every((trade) => trade.exitReason === "strategy_stop_loss" && trade.exitAt === t0 + 60_000));
+  assert.equal(result.trades.find((trade) => trade.legId === "call")?.exitPrice, 20);
+});
+
+test("combined stop exits on a pump that returns to its start inside the candle, as live does", () => {
+  const callBars = [candle(t0, 10), candle(t0 + 60_000, 10, 25, 10, 10), candle(t0 + 120_000, 10), candle(t0 + 180_000, 10)];
+  const result = strangleRun({ callBars, putBars: flat(10), groupRisk: { maxLossPctOfPremium: 0.5 } });
+  assert.equal(result.totalTrades, 2);
+  assert.ok(Math.abs(result.trades.reduce((sum, trade) => sum + trade.grossPnl, 0) + 10) < 1e-9);
+});
+
+test("combined stop does not add call and put highs that belong to opposite moves", () => {
+  // Call high 18 comes with put low 4, put high 18 with call low 4: each way the loss is 2, never 16.
+  const swing = (minute: number) => candle(t0 + minute * 60_000, 10, 18, 4, 10);
+  const bars = [candle(t0, 10), swing(1), swing(2), candle(t0 + 180_000, 10)];
+  const result = strangleRun({ callBars: bars, putBars: bars, groupRisk: { maxLoss: 5 } });
+  assert.equal(result.totalTrades, 0);
+});
+
+test("combined stop fills at the open when the candle gaps past it", () => {
+  const callBars = [candle(t0, 10), candle(t0 + 60_000, 30, 32, 28, 29), candle(t0 + 120_000, 29), candle(t0 + 180_000, 29)];
+  const result = strangleRun({ callBars, putBars: flat(10), groupRisk: { maxLoss: 10 } });
+  assert.equal(result.trades.find((trade) => trade.legId === "call")?.exitPrice, 30);
+});
+
+test("combined target fills at its level, and the stop wins when one candle holds both", () => {
+  const drop = [candle(t0, 10), candle(t0 + 60_000, 10, 10, 2, 9), candle(t0 + 120_000, 9), candle(t0 + 180_000, 9)];
+  const target = strangleRun({ callBars: drop, putBars: flat(10), groupRisk: { maxProfit: 5 } });
+  assert.equal(target.trades.find((trade) => trade.legId === "call")?.exitPrice, 5);
+  assert.ok(target.trades.every((trade) => trade.exitReason === "strategy_take_profit"));
+
+  const both = [candle(t0, 10), candle(t0 + 60_000, 10, 18, 2, 10), candle(t0 + 120_000, 10), candle(t0 + 180_000, 10)];
+  const stop = strangleRun({ callBars: both, putBars: flat(10), groupRisk: { maxProfit: 5, maxLoss: 5 } });
+  assert.ok(stop.trades.every((trade) => trade.exitReason === "strategy_stop_loss" && trade.ambiguousIntrabar));
+  assert.ok(stop.warnings.some((warning) => warning.code === "AMBIGUOUS_INTRABAR_STOP_TARGET"));
+});
+
+test("combined trail exits when the close gives back a profit made inside the same candle", () => {
+  // Best +8 at call 2, give back 3 → exit at call 5.
+  const callBars = [candle(t0, 10), candle(t0 + 60_000, 10, 10, 2, 9), candle(t0 + 120_000, 9), candle(t0 + 180_000, 9)];
+  const result = strangleRun({ callBars, putBars: flat(10), groupRisk: { trailing: { activationProfit: 5, giveback: 3 } } });
+  assert.equal(result.trades.find((trade) => trade.legId === "call")?.exitPrice, 5);
+});
+
+test("after a leg stop, the combined stop uses only that candle's close for the other legs", () => {
+  // Call stops at 15 (−5). The put's high of 16 in that candle may have come first, so it must not count.
+  const callBars = [candle(t0, 10), candle(t0 + 60_000, 10, 20, 10, 18), candle(t0 + 120_000, 18), candle(t0 + 180_000, 18)];
+  const putBars = [candle(t0, 10), candle(t0 + 60_000, 10, 16, 8, 8), candle(t0 + 120_000, 8), candle(t0 + 180_000, 8)];
+  const result = strangleRun({ callBars, putBars, callRisk: { stopLossPct: 0.5 }, groupRisk: { maxLoss: 8 } });
+  assert.deepEqual(result.trades.map((trade) => [trade.legId, trade.exitReason]), [["call", "stop_loss"]]);
 });
 
 test("combined-premium stop-loss stays open while the loss is below that share of premium", () => {
